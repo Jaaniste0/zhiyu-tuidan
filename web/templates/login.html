@@ -5,7 +5,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>智愈退单 · 直播退货诊断 Agent</title>
 <link rel="stylesheet" href="{{ url_for('static', filename='app.css') }}">
-<script>document.documentElement.classList.add("js");</script>
+<script nonce="{{ g.csp_nonce }}">document.documentElement.classList.add("js");</script>
 </head>
 <body>
 
@@ -107,7 +107,7 @@
   </section>
 </div>
 
-<script>
+<script nonce="{{ g.csp_nonce }}">
 /* 滚动渐显：进入视口才浮现，同一批进入的按顺序错峰 70ms。
    阈值取 0.25 并让视口底部内缩 10%，这样靠近首屏底部的元素要真的滚一点才出现。 */
 (function () {
@@ -166,7 +166,7 @@
 })();
 </script>
 
-<script>
+<script nonce="{{ g.csp_nonce }}">
 (function () {
   var current = "owner";
   var alertBox = document.getElementById("alert");

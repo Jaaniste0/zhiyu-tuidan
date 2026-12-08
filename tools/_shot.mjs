@@ -8,7 +8,7 @@ import fs from "node:fs";
 const EDGE = "C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe";
 const PORT = 9344;
 const PROFILE = "C:/Users/bbmm2/AppData/Local/Temp/zy_cdp_" + Date.now();
-const BASE = "http://127.0.0.1:5180";
+const BASE = process.env.ZY_BASE || "http://127.0.0.1:5180";
 
 const scenario = process.argv[2] || "main";
 const OUT = process.argv[3] || "out/shot.png";

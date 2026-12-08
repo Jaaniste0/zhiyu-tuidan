@@ -22,14 +22,20 @@ from __future__ import annotations
 
 import io
 import json
+import logging
 import os
 import threading
 import time
-from datetime import datetime
+from datetime import datetime, timedelta
 
-from flask import (Flask, Response, redirect, render_template, request, send_file,
+from flask import (Flask, Response, g, redirect, render_template, request, send_file,
                    session, stream_with_context, url_for)
 from flask_restful import Api, Resource
+from werkzeug.exceptions import HTTPException
+
+from core import obs, security, settings
+
+log = logging.getLogger("zyt.app")
 
 
 def _preload_dense_deps():
@@ -51,12 +57,31 @@ BASE = os.path.dirname(os.path.abspath(__file__))
 DATA = os.path.join(BASE, "data")
 
 app = Flask(__name__, static_folder="web/static", template_folder="web/templates")
-app.secret_key = os.environ.get("SECRET_KEY") or "zhiyu-tuidan-dev-key-2026"
-app.config["MAX_CONTENT_LENGTH"] = 32 * 1024 * 1024
+# key 不再有写死的默认值：环境变量 → .secret_key → 首次启动随机生成（见 core/settings.py）
+app.secret_key = settings.SECRET_KEY
+app.config["MAX_CONTENT_LENGTH"] = settings.MAX_UPLOAD_MB * 1024 * 1024
 # 中文不转义、去掉多余空格：同样的数据，响应体小一截，抓包看也清楚
 app.config["RESTFUL_JSON"] = {"ensure_ascii": False, "separators": (",", ":")}
 
+# 会话 cookie 的四个开关显式写出来，不依赖框架默认值：
+#   HttpOnly   → XSS 拿不到 document.cookie
+#   SameSite   → 跨站表单提交不带 cookie（CSRF 的第一道，core/security.py 是第二道）
+#   Secure     → 生产 + HTTPS 时打开，本地 http 演示必须关，否则浏览器直接不存
+#   PERMANENT  → 8 小时过期，隔夜要重新登录
+app.config.update(
+    SESSION_COOKIE_HTTPONLY=True,
+    SESSION_COOKIE_SAMESITE="Lax",
+    SESSION_COOKIE_SECURE=settings.COOKIE_SECURE,
+    PERMANENT_SESSION_LIFETIME=timedelta(hours=settings.SESSION_HOURS),
+)
+
 api = Api(app)
+
+# 请求日志（含 X-Request-Id）与安全头/来源校验。放在路由注册之前，
+# 这样连 404 也走同一套日志。
+obs.setup()
+obs.install(app)
+security.install(app)
 
 
 # --------------------------------------------------------------------- 角色
@@ -87,8 +112,13 @@ ROLES = {
 
 # --------------------------------------------------------------------- 全局状态
 class State:
+    # 缓存条目上限。键里带数据集版本号，正常使用只有几十条；
+    # 上传几十次表之后旧版本会攒起来，这里给一个硬上限，别让它无限长。
+    MEMO_MAX = 512
+
     def __init__(self):
         self.lock = threading.Lock()
+        self._ensure_lock = threading.Lock()
         self.df = None
         self.agent = None
         self.retriever = None
@@ -127,8 +157,18 @@ class State:
             return ds["report"]
 
     def ensure(self):
-        if self.df is None:
-            self.load()
+        """
+        首次访问时装载。
+
+        双重检查：多个请求同时打进来时，只有第一个真正装载，其余的在
+        _ensure_lock 上排队，醒来发现 df 已经有了就直接走。没有这把锁，
+        冷启动瞬间的并发请求会各装载一遍（每次 0.6 s，还各自建一遍索引）。
+        """
+        if self.df is not None:
+            return
+        with self._ensure_lock:
+            if self.df is None:
+                self.load()
 
     # 按版本号缓存：同一份数据只算一次
     def memo(self, key, fn):
@@ -137,6 +177,10 @@ class State:
         if hit is not _MISS:
             return hit
         val = fn()
+        if len(self._memo) >= self.MEMO_MAX:
+            # dict 保序，砍掉最早写进来的那批（换表前留下的旧版本）
+            for old in list(self._memo)[: self.MEMO_MAX // 4]:
+                self._memo.pop(old, None)
         self._memo[k] = val
         return val
 
@@ -220,14 +264,31 @@ class LoginResource(Resource):
         username = (body.get("username") or "").strip()
         password = body.get("password") or ""
         role_want = body.get("role")
+
+        # 限流放在密码校验之前：让「猜一百次」变成「猜八次等两分钟」。
+        # 判定按 IP+账号 与 纯 IP 两路，两个都过才放行。
+        wait = security.THROTTLE.retry_after(username)
+        if wait:
+            return ({"ok": False, "error": f"尝试次数过多，请 {wait} 秒后再试"},
+                    429, {"Retry-After": str(wait)})
+
         rec = staff.verify(username, password)
         if not rec:
+            security.THROTTLE.fail(username)
             # 账号不存在与密码错误合并成一句：分开说等于送给对方一个账号探测器
+            log.warning("登录失败 user=%s ip=%s", username or "-", security.LoginThrottle.client_ip())
             return err("账号或密码不正确", 400)
         if role_want and role_want != rec["role"]:
+            security.THROTTLE.fail(username)
+            log.warning("身份不符 user=%s 选=%s 实际=%s", username, role_want, rec["role"])
             return err(f"该账号的身份是「{ROLES[rec['role']]['name']}」，与所选身份不一致", 400)
+
+        security.THROTTLE.success(username)
+        session.permanent = True
         session["user"] = {"username": username, "name": rec["name"],
                            "role": rec["role"], "store": rec["store"]}
+        log.info("登录成功 user=%s role=%s ip=%s",
+                 username, rec["role"], security.LoginThrottle.client_ip())
         return ok({"role": rec["role"], "role_name": ROLES[rec["role"]]["name"],
                    "name": rec["name"]})
 
@@ -355,13 +416,16 @@ class ChatResource(Resource):
 
         def gen():
             yield _sse({"type": "start", "ts": int(time.time() * 1000)})
+            t_calc = time.perf_counter()
             try:
                 res = STATE.agent.ask(q, period=period)
             except Exception as e:  # noqa: BLE001
-                yield _sse({"type": "error", "message": f"处理失败：{e}"})
+                log.exception("对话处理失败 q=%s", q[:60])
+                yield _sse({"type": "error", "message": "处理失败，请稍后重试"})
                 yield _sse({"type": "done"})
                 yield "data: [DONE]\n\n"
                 return
+            calc_ms = int((time.perf_counter() - t_calc) * 1000)
             yield _sse({"type": "meta", "intent": res["intent"],
                         "receipt": res["receipt"], "suggest": res["suggest"]})
 
@@ -403,7 +467,7 @@ class ChatResource(Resource):
                                 "ms": int(LLM_TIMEOUT * 1000),
                                 "model": llm_client.model_name()})
 
-            yield _sse({"type": "done", "elapsed_ms": res.get("elapsed_ms")})
+            yield _sse({"type": "done", "elapsed_ms": calc_ms})
             yield "data: [DONE]\n\n"
 
         resp = Response(stream_with_context(gen()), mimetype="text/event-stream")
@@ -438,20 +502,48 @@ class DetailResource(Resource):
 
 
 # --------------------------------------------------------------------- 数据集
+def _upload_reason(e: Exception) -> str:
+    """
+    把解析异常翻译成商家能照着改的一句话。
+
+    data_loader 抛的 ValueError 是我们自己写的中文说明（「缺少必需列：review」
+    这类），原样透出；其余异常（pandas 的 KeyError、openpyxl 的 BadZipFile）
+    里面带内部路径与列名，只进日志，不回显。
+    """
+    msg = str(e or "").strip()
+    if isinstance(e, ValueError) and msg and len(msg) <= 200:
+        return f"解析失败：{msg}"
+    if isinstance(e, UnicodeDecodeError):
+        return "编码无法识别，请另存为 UTF-8 或 GBK 再传"
+    return "文件解析失败：表头或编码不符合要求。可先下载演示集，对照列名后再试"
+
+
 class UploadResource(Resource):
     def post(self):
         guard = need("dataset")
         if guard:
             return guard
         f = request.files.get("file")
-        if not f or not f.filename:
+        if not f:
             return err("没有收到文件", 400)
+        # 扩展名 + 魔数 + 空文件：改名成 .csv 的 exe 进不来
+        try:
+            security.check_upload(f)
+        except security.UploadError as e:
+            return err(str(e), 400)
+
         raw = f.read()
         t0 = time.time()
         try:
             rep = STATE.load(io.BytesIO(raw), f.filename)
         except Exception as e:  # noqa: BLE001
-            return err(f"解析失败：{e}", 400)
+            # 解析失败的完整堆栈进日志，给用户看的是能照着改的一句话。
+            # 我们不把 Exception 原文直接甩到页面上——那里面有 pandas 的内部路径。
+            log.warning("上传解析失败 file=%s size=%d err=%s: %s",
+                        f.filename, len(raw), e.__class__.__name__, e)
+            return err(_upload_reason(e), 400)
+        log.info("数据集已更换 file=%s rows=%d ms=%d",
+                 f.filename, rep["rows"], int((time.time() - t0) * 1000))
         return ok({
             "report": rep,
             "state": _state_payload(),
@@ -491,7 +583,11 @@ def _num(v, default=None):
 
 
 def _fin_args():
-    body = request.get_json(silent=True) or {} if request.method == "POST" else {}
+    # 拆成两行写：原来那句 `a or {} if cond else {}` 靠运算符优先级，
+    # 读的人要多想一秒才知道 cond 为假时连 json 都不解析。
+    body = {}
+    if request.method == "POST":
+        body = request.get_json(silent=True) or {}
     per = body.get("period") or STATE.agent.current
     ab = STATE.agent.ab
     delta = _num(body.get("delta_pt"), abs(ab["delta_pt"]) if ab else 3.0)
@@ -783,18 +879,62 @@ def _json_out(data, code, headers=None):
     return resp
 
 
+# 框架自带的这几类描述是英文句子（"The method is not allowed for ..."），
+# 换成人话给商家看；400/401/403 则保住我们自己写的中文说明。
+_HTTP_MSG = {
+    400: "请求格式不正确",
+    401: "未登录",
+    403: "没有该操作权限",
+    404: "接口不存在",
+    405: "该方法不被支持",
+    413: f"上传文件超过 {settings.MAX_UPLOAD_MB}MB 上限，请拆分后再传",
+    429: "请求过于频繁",
+}
+
+
 def _handle_error(e):
     code = getattr(e, "code", 500)
     if not isinstance(code, int):
         code = 500
     msg = getattr(e, "description", None) or str(e) or "服务器内部错误"
+    if code in _HTTP_MSG:
+        msg = _HTTP_MSG[code]
     if code >= 500:
-        app.logger.exception("unhandled error: %s", e)
+        # 堆栈进日志（带 request id），页面上只给一句话。
+        # 生产模式下连 str(e) 都不回显——异常消息里常有绝对路径与表结构。
+        log.exception("未处理异常 rid=%s", getattr(g, "rid", "-"))
+        if settings.IS_PROD:
+            msg = "服务器内部错误，请联系管理员并提供请求编号"
     payload = json.dumps({"ok": False, "error": msg}, ensure_ascii=False)
     return app.response_class(payload, mimetype="application/json", status=code)
 
 
 api.handle_error = _handle_error
+
+
+# 路由层错误（路径不存在、方法不对、上传超限）不走 flask-restful 的 handle_error，
+# 默认会吐一页 Werkzeug 的 HTML。接口约定的是「返回体统一为 {ok,error}」，
+# 前端 fetch 拿到 HTML 会在 res.json() 那一行炸掉——补上这一层。
+@app.errorhandler(HTTPException)
+def _http_error(e):
+    code = int(getattr(e, "code", 500) or 500)
+    if code < 400:
+        code = 500
+    if code >= 500:
+        log.exception("HTTP %s rid=%s", code, getattr(g, "rid", "-"))
+    msg = _HTTP_MSG.get(code) or ("服务器内部错误" if code >= 500 else "请求失败")
+
+    if request.path.startswith(("/api", "/healthz")):
+        payload = json.dumps({"ok": False, "error": msg}, ensure_ascii=False)
+        return app.response_class(payload, mimetype="application/json", status=code)
+
+    # 页面路径给一张能看懂的落地页，不要甩 Werkzeug 的英文调试页
+    return app.response_class(
+        f"<!doctype html><meta charset=utf-8><title>{code}</title>"
+        f"<div style='font:16px/1.7 system-ui;padding:60px;color:#333'>"
+        f"<h1 style='font-size:44px;margin:0'>{code}</h1><p>{msg}</p>"
+        f"<p><a href='/' style='color:#a33'>回首页</a></p></div>",
+        status=code, mimetype="text/html")
 
 
 # --------------------------------------------------------------------- 启动
@@ -803,16 +943,27 @@ def bootstrap():
     STATE.load()
 
 
+def _report_runtime(elapsed_ms: int) -> None:
+    st = llm_client.stat()
+    log.info("数据集就绪 %d 条 · %d 个周期 · 装载 %d ms",
+             len(STATE.df), len(STATE.agent.periods), elapsed_ms)
+    if st["on"]:
+        log.info("润色层已启用：%s（仅改写措辞，数字由规则引擎给出）", st["model"])
+    elif st["has_key"]:
+        log.info("润色层被 LLM_ON=0 关闭，全程使用模板文案")
+    else:
+        log.info("未配置 LLM_API_KEY，润色层不启用，模板文案照常可用")
+    log.info("运行模式 %s · 会话 %d 小时 · 上传上限 %dMB · 来源校验 %s",
+             "生产" if settings.IS_PROD else "开发", settings.SESSION_HOURS,
+             settings.MAX_UPLOAD_MB, "开启")
+
+
 if __name__ == "__main__":
     t = time.time()
     bootstrap()
+    _report_runtime(int((time.time() - t) * 1000))
+    if settings.IS_PROD:
+        log.warning("检测到 ZY_ENV=prod：请用 wsgi.py + waitress 启动，"
+                    "Flask 自带服务器只适合开发（单进程、无超时保护）")
     port = int(os.environ.get("PORT", 5180))
-    print(f"[zhiyu-tuidan] 数据集就绪，用时 {int((time.time() - t) * 1000)} ms")
-    st = llm_client.stat()
-    if st["on"]:
-        print(f"[zhiyu-tuidan] 润色层已启用：{st['model']}（仅改写措辞，数字由规则引擎给出）")
-    elif st["has_key"]:
-        print("[zhiyu-tuidan] 润色层被 LLM_ON=0 关闭，全程使用模板文案")
-    else:
-        print("[zhiyu-tuidan] 未配置 LLM_API_KEY，润色层不启用，模板文案照常可用")
     app.run(host="127.0.0.1", port=port, debug=False, threaded=True)

@@ -19,6 +19,15 @@ import time
 BASE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, BASE)
 
+# 跑基准时把请求日志压到 WARNING：否则每个请求一行，把结果表冲得没法看。
+os.environ.setdefault("ZY_LOG_LEVEL", "WARNING")
+
+# 润色层默认关掉。基准测的是「规则引擎 + 检索」的真实成本，那是毫秒级的确定性
+# 工作量；把一次 1.3-1.9 秒的模型往返混进「整轮计算」，数字只会随网络抖动，
+# 不再反映代码改动的效果。要看含润色的时序：python tools/bench.py --llm
+if "--llm" not in sys.argv:
+    os.environ["LLM_ON"] = "0"
+
 
 def ms(sec: float) -> str:
     return f"{sec * 1000:7.1f} ms"

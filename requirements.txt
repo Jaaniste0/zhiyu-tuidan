@@ -7,3 +7,7 @@ matplotlib>=3.8
 pillow>=10.0
 openpyxl>=3.1
 requests>=2.31
+
+# 生产入口（wsgi.py）。纯 Python 实现，Windows 上不用编译；
+# 开发时 `python app.py` 走 Flask 自带服务器，不需要它。
+waitress>=3.0

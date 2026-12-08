@@ -19,6 +19,7 @@
 from __future__ import annotations
 
 import hashlib
+import hmac
 import json
 import os
 import secrets
@@ -159,8 +160,14 @@ def verify(username: str, password: str):
     with _conn() as c:
         r = c.execute("SELECT * FROM staff WHERE username=?", (username,)).fetchone()
     if not r:
+        # 账号不存在也走一遍同样的哈希计算：否则「查无此人」会比「密码不对」
+        # 快上几个数量级，提示语统一了也没用，时间差照样能探出哪些账号存在。
+        _hash(password or "", "0" * 16)
         return None
-    if _hash(password or "", r["salt"]) != r["pw_hash"]:
+    # compare_digest 而不是 !=：字符串比较会在第一个不同字节处返回，
+    # 响应时间的差异理论上可以一个字符一个字符地把哈希试出来。
+    # 这里先算再比，两边长度固定，比较本身是常数时间。
+    if not hmac.compare_digest(_hash(password or "", r["salt"]), r["pw_hash"]):
         return None
     return {"username": r["username"], "name": r["name"], "role": r["role"],
             "store": r["store"] or STORE, "is_demo": bool(r["is_demo"])}
@@ -194,9 +201,11 @@ def create(name: str, role: str, username: str = "", by: str = "") -> dict:
         raise ValueError("姓名过长（最多 20 字）")
 
     username = (username or "").strip().lower()
-    if username and not all(ch.isalnum() or ch == "_" for ch in username):
+    # isalnum() 对中文也是 True，所以这里要额外限 ascii——
+    # 否则「张三」能过校验，而提示语写的是「只能用字母、数字、下划线」。
+    if username and not all((ch.isalnum() and ch.isascii()) or ch == "_" for ch in username):
         raise ValueError("账号只能用字母、数字、下划线")
-    if username and not username[0].isalpha():
+    if username and not (username[0].isascii() and username[0].isalpha()):
         raise ValueError("账号要以字母开头")
 
     pwd = _new_password()

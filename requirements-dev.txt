@@ -1,0 +1,4 @@
+-r requirements.txt
+
+# 只有开发和自检需要，运行时不依赖
+pytest>=8.0

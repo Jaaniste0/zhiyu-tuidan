@@ -23,6 +23,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import threading
 from typing import Iterable, List, Optional
 
 _NUM_RE = re.compile(r"\d+(?:\.\d+)?")
@@ -71,6 +72,25 @@ def _requests():
         return requests
     except Exception:  # noqa: BLE001
         return None
+
+
+# 每条线程一个 Session：连接复用，省掉每次调用前的一次 TLS 握手。
+# 实测一次往返里握手占 200-400 ms，而润色是每轮对话都要做的事——
+# 省下来的时间直接体现在「润色补上」那一栏。用 threading.local 而不是
+# 全局单例，是因为 requests.Session 不保证线程安全，而这个服务是多线程的。
+_session_local = threading.local()
+
+
+def _session():
+    s = getattr(_session_local, "s", None)
+    if s is None:
+        requests = _requests()
+        if requests is None:
+            return None
+        s = requests.Session()
+        s.headers.update({"Connection": "keep-alive"})
+        _session_local.s = s
+    return s
 
 
 def enabled() -> bool:
@@ -160,7 +180,9 @@ def polish(facts: dict, timeout: float = 8.0) -> Optional[dict]:
     import time as _t
     t0 = _t.time()
     key = os.environ["LLM_API_KEY"]
-    requests = _requests()
+    sess = _session()
+    if sess is None:
+        return None
     model = model_name()
     payload = {
         "model": model,
@@ -178,7 +200,7 @@ def polish(facts: dict, timeout: float = 8.0) -> Optional[dict]:
                 "ms": int((_t.time() - t0) * 1000), "model": model}
 
     try:
-        r = requests.post(
+        r = sess.post(
             os.environ.get("LLM_BASE_URL", DEFAULT_BASE).rstrip("/") + "/chat/completions",
             headers={"Authorization": f"Bearer {key}", "Content-Type": "application/json"},
             json=payload, timeout=timeout,

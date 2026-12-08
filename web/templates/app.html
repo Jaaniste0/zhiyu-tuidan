@@ -234,6 +234,6 @@
 </div>
 
 <input type="file" id="fileInput" accept=".csv,.xlsx,.xls,.txt" hidden>
-<script src="{{ url_for('static', filename='app.js') }}"></script>
+<script nonce="{{ g.csp_nonce }}" src="{{ url_for('static', filename='app.js') }}"></script>
 </body>
 </html>

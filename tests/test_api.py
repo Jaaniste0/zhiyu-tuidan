@@ -1,0 +1,330 @@
+"""
+接口层测试：鉴权、权限矩阵、来源校验、安全头、上传守卫、SSE 契约、员工 CRUD。
+
+这里不重复 tests/eval.py 已经做的事（归因准确率、检索一致性、意图路由、润色闸门）。
+eval.py 测的是「算得对不对」，这份测的是「拦没拦住」——两者不能互相替代：
+算法 97% 准确，但某个接口忘了判权限，项目一样不能上。
+
+跑法：
+    .venv/Scripts/python -m pytest -q
+"""
+
+from __future__ import annotations
+
+import io
+import json
+
+import pytest
+
+DEMO_CSV = (
+    "订单编号,是否退货,评价内容,退货原因,商品名称,数据周期\n"
+    "A001,是,尺码偏小一码，平时穿 M 这件穿不下,描述不符,皮衣,W1\n"
+    "A002,否,挺好的,,\u76ae\u8863,W1\n"
+    "A003,是,直播看着是焦糖色收到偏黑,描述不符,皮衣,W1\n"
+)
+
+
+# --------------------------------------------------------------------- 基础
+def test_healthz(client):
+    r = client.get("/healthz")
+    assert r.status_code == 200
+    body = r.get_json()
+    assert body["ok"] is True
+    assert body["data"]["rows"] > 0
+
+
+def test_security_headers(client):
+    r = client.get("/login")
+    h = r.headers
+    assert h["X-Content-Type-Options"] == "nosniff"
+    assert h["X-Frame-Options"] == "SAMEORIGIN"
+    assert "default-src 'self'" in h["Content-Security-Policy"]
+    # 内联脚本靠 nonce 放行，不是 'unsafe-inline'
+    assert "nonce-" in h["Content-Security-Policy"]
+    assert h["X-Request-Id"]
+
+
+def test_requires_login(client):
+    for path in ("/api/state", "/api/staff", "/api/finance"):
+        r = client.get(path)
+        assert r.status_code == 401, path
+        assert r.get_json()["ok"] is False
+
+
+def test_meta_self_describes(client):
+    data = client.get("/api/meta").get_json()["data"]
+    assert data["count"] >= 20
+    assert any(e["path"] == "/api/chat" and e["stream"] for e in data["endpoints"])
+
+
+# --------------------------------------------------------------------- 鉴权
+def test_login_ok_and_me(login, client):
+    r = login()
+    assert r.status_code == 200
+    assert r.get_json()["data"]["role"] == "owner"
+    me = client.get("/api/me").get_json()["data"]
+    assert me["role_name"] == "店主"
+    assert "staff" in me["caps"]
+
+
+def test_login_wrong_password(login):
+    r = login(password="bad")
+    assert r.status_code == 400
+    # 账号不存在与密码错误必须是同一句话，否则就成了账号探测器
+    r2 = login(username="nobody")
+    assert r.get_json()["error"] == r2.get_json()["error"]
+
+
+def test_login_role_mismatch(login):
+    r = login(role="service")  # laoban 是 owner
+    assert r.status_code == 400
+    assert "身份" in r.get_json()["error"]
+
+
+def test_login_throttle(login):
+    for _ in range(security_limit()):
+        assert login(password="bad").status_code == 400
+    r = login(password="bad")
+    assert r.status_code == 429
+    assert "Retry-After" in r.headers
+
+
+def security_limit() -> int:
+    from core.security import LoginThrottle
+    return LoginThrottle.LIMIT
+
+
+def test_logout(owner):
+    assert owner.post("/api/logout").status_code == 200
+    assert owner.get("/api/me").status_code == 401
+
+
+# --------------------------------------------------------------------- 权限
+@pytest.mark.parametrize("path,method", [
+    ("/api/staff", "get"),
+    ("/api/staff/laoban/reset", "post"),
+])
+def test_ops_cannot_touch_staff(ops, path, method):
+    """员工管理只挂给店主。前端不显示页签不算数，接口必须自己拦。"""
+    r = getattr(ops, method)(path, json={})
+    assert r.status_code == 403
+
+
+def test_kefu_cannot_see_finance(kefu):
+    r = kefu.get("/api/finance")
+    assert r.status_code == 403
+
+
+def test_ops_can_see_finance(ops):
+    r = ops.get("/api/finance")
+    assert r.status_code == 200
+    assert r.get_json()["data"]["editable"] is False  # 运营看得到、改不了
+
+
+def test_owner_can_edit_finance(owner):
+    r = owner.get("/api/finance")
+    assert r.get_json()["data"]["editable"] is True
+
+
+# --------------------------------------------------------------------- 来源校验
+def test_cross_origin_write_blocked(client, login):
+    login()
+    r = client.post("/api/finance", json={"delta_pt": 5},
+                    headers={"Origin": "https://evil.example.com"})
+    assert r.status_code == 403
+    assert r.get_json()["ok"] is False
+
+
+def test_same_origin_write_allowed(client, login):
+    login()
+    r = client.post("/api/finance", json={"delta_pt": 5},
+                    headers={"Origin": "http://localhost"})
+    assert r.status_code == 200
+
+
+# --------------------------------------------------------------------- 对话
+def test_chat_returns_blocks(client, login):
+    login()
+    r = client.post("/api/chat", json={"q": "为什么皮衣退货高？", "stream": False})
+    assert r.status_code == 200
+    data = r.get_json()["data"]
+    assert data["intent"] == "why"
+    assert len(data["blocks"]) > 0
+    assert data["receipt"]
+
+
+def test_chat_offtopic_calls_nothing(client, login):
+    login()
+    r = client.post("/api/chat", json={"q": "今天天气怎么样", "stream": False})
+    data = r.get_json()["data"]
+    assert data["intent"] == "offtopic"
+    assert data["receipt"].get("tools") in ([], None, "")
+
+
+def test_chat_empty_question(client, login):
+    login()
+    assert client.post("/api/chat", json={"q": "  "}).status_code == 400
+
+
+def test_chat_sse_contract(client, login):
+    login()
+    r = client.post("/api/chat", json={"q": "能省多少钱？", "stream": True})
+    assert r.status_code == 200
+    assert r.mimetype == "text/event-stream"
+    raw = r.get_data(as_text=True)
+    types = [json.loads(ln[6:])["type"] for ln in raw.splitlines()
+             if ln.startswith("data: {")]
+    # start 必须第一个到，否则前端要等到算完才建连
+    assert types[0] == "start"
+    assert "meta" in types and "block" in types and types[-1] == "done"
+    assert raw.rstrip().endswith("data: [DONE]")
+
+    done = [json.loads(ln[6:]) for ln in raw.splitlines()
+            if ln.startswith("data: {") and '"done"' in ln][-1]
+    assert isinstance(done["elapsed_ms"], int) and done["elapsed_ms"] >= 0
+
+
+# --------------------------------------------------------------------- 上传
+def _upload(client, filename: str, content: bytes):
+    return client.post("/api/dataset/upload",
+                       data={"file": (io.BytesIO(content), filename)},
+                       content_type="multipart/form-data")
+
+
+@pytest.fixture
+def _demo_dataset_restored():
+    """数据集是全进程共享的：上传成功会换掉它，用例结束必须退回演示集，
+    否则后面测出图、详情的用例读到的就是这份三行测试表。"""
+    yield
+    import app as app_mod
+    app_mod.STATE.load()
+
+
+def test_upload_rejects_bad_extension(owner):
+    r = _upload(owner, "evil.exe", b"MZ\x90\x00")
+    assert r.status_code == 400
+    assert "只接受" in r.get_json()["error"]
+
+
+def test_upload_rejects_fake_xlsx(owner):
+    r = _upload(owner, "假表格.xlsx", "这其实是一段文本，不是 zip".encode("utf-8"))
+    assert r.status_code == 400
+    assert "xlsx" in r.get_json()["error"]
+
+
+def test_upload_rejects_empty(owner):
+    assert _upload(owner, "empty.csv", b"   \n").status_code == 400
+
+
+def test_upload_accepts_csv(owner, _demo_dataset_restored):
+    r = _upload(owner, "shop.csv", DEMO_CSV.encode("utf-8"))
+    assert r.status_code == 200, r.get_json()
+    data = r.get_json()["data"]
+    assert data["report"]["rows"] == 3
+    assert data["report"]["returns"] == 2
+    # 上传后主动开口，不等提问
+    assert data["brief"]
+
+
+def test_upload_missing_required_column(owner):
+    r = _upload(owner, "bad.csv", "订单编号,金额\nA1,10\n".encode("utf-8"))
+    assert r.status_code == 400
+    assert "必需列" in r.get_json()["error"]
+
+
+def test_upload_too_large(owner):
+    import app as app_mod
+    old = app_mod.app.config["MAX_CONTENT_LENGTH"]
+    app_mod.app.config["MAX_CONTENT_LENGTH"] = 512
+    try:
+        r = _upload(owner, "big.csv", b"a" * 5000)
+        assert r.status_code == 413
+        assert r.get_json()["ok"] is False
+    finally:
+        app_mod.app.config["MAX_CONTENT_LENGTH"] = old
+
+
+# --------------------------------------------------------------------- 错误兜底
+def test_unknown_api_returns_json(client):
+    """接口约定「返回体统一为 {ok,error}」。路径不存在时如果吐 HTML，
+    前端 res.json() 会在那一行炸掉，用户看到的是白屏而不是错误提示。"""
+    r = client.get("/api/definitely-not-here")
+    assert r.status_code == 404
+    assert r.mimetype == "application/json"
+    assert r.get_json() == {"ok": False, "error": "接口不存在"}
+
+
+def test_wrong_method_returns_json(client):
+    r = client.delete("/healthz")
+    assert r.status_code == 405
+    assert r.get_json()["error"] == "该方法不被支持"
+
+
+# --------------------------------------------------------------------- 出图与详情
+def test_chart_png(client, login):
+    login()
+    r = client.get("/api/chart/attribution.png")
+    assert r.status_code == 200
+    assert r.data[:8] == b"\x89PNG\r\n\x1a\n"
+
+
+def test_detail_returns_evidence(client, login):
+    login()
+    state = client.get("/api/state").get_json()["data"]
+    top = state["attribution"][0]
+    r = client.post("/api/detail", json={"kind": "reason", "code": top["code"],
+                                         "period": state["current"]})
+    assert r.status_code == 200
+    data = r.get_json()["data"]
+    assert data["title"]
+    assert data["blocks"], "详情页不该是空的"
+    # 详情与表格同源：单数必须与归因表里那一行一致
+    assert str(top["count"]) in json.dumps(data, ensure_ascii=False)
+
+
+# --------------------------------------------------------------------- 员工
+def test_staff_crud(owner):
+    r = owner.post("/api/staff", json={"name": "测试员工", "role": "ops"})
+    assert r.status_code == 200
+    rec = r.get_json()["data"]
+    assert rec["password"] and len(rec["password"]) == 8
+
+    names = [s["username"] for s in owner.get("/api/staff").get_json()["data"]["staff"]]
+    assert rec["username"] in names
+    # 名册不出哈希，也不出密码
+    assert "password" not in json.dumps(owner.get("/api/staff").get_json(), ensure_ascii=False)
+    assert "pw_hash" not in json.dumps(owner.get("/api/staff").get_json(), ensure_ascii=False)
+
+    assert owner.post(f"/api/staff/{rec['username']}/reset").status_code == 200
+    assert owner.delete(f"/api/staff/{rec['username']}").status_code == 200
+
+
+def test_staff_username_rules(owner):
+    assert owner.post("/api/staff", json={"name": "x", "role": "ops",
+                                          "username": "张三"}).status_code == 400
+    assert owner.post("/api/staff", json={"name": "x", "role": "ops",
+                                          "username": "1abc"}).status_code == 400
+
+
+def test_cannot_delete_self(owner):
+    r = owner.delete("/api/staff/laoban")
+    assert r.status_code == 400
+    assert "当前登录" in r.get_json()["error"]
+
+
+def test_cannot_delete_last_owner(client, login):
+    # 注意：这条会删掉演示账号 laoban，故意放在文件最后。
+    # 用的是 tmp 目录里的独立 db，不会碰到 data/staff.db 里那三个演示账号。
+    login("laoban")
+    r = client.post("/api/staff", json={"name": "二店主", "role": "owner",
+                                        "username": "laoban2"})
+    assert r.status_code == 200
+    pwd = r.get_json()["data"]["password"]      # 明文只在这一次的返回里
+    assert pwd != "123456"
+
+    client.post("/api/logout")
+    assert login("laoban2", pwd).status_code == 200
+    assert client.delete("/api/staff/laoban").status_code == 200
+    # 现在只剩 laoban2 自己：删自己会被「不能删当前账号」先挡住
+    assert client.delete("/api/staff/laoban2").status_code == 400
+    client.post("/api/logout")
