@@ -11,33 +11,38 @@
 
 <div class="gate">
 
-  <section class="gate-pitch">
-    <div class="brand rv"><strong>智愈退单</strong><span>Zhiyu Tuidan</span></div>
+  <section class="gate-pitch" id="gatePitch">
+    <div class="brand rv"><em>Zhiyu Tuidan</em> · 直播退货诊断 Agent</div>
 
-    <h1 class="rv">把每一笔退货，<br>算成<em>能改的那一句话</em>。</h1>
+    <h1 class="rv" id="pitchTitle">把每一笔退货，<br>算成<em>能改的那一句话</em>。</h1>
 
     <p class="lede rv">
-      海宁中小商户的直播间里，退货不是概率问题，是信息问题。
-      哪一类原因在涨、涨在哪个 SKU、买家原话怎么说、改哪句口播能压下去多少——
-      这些都能从你已经导出的那张订单评价表里算出来。
+      海宁中小商户的直播间里，退货不是概率问题，是信息问题。<br>
+      哪一类原因在涨、改哪句口播能压下去多少，都在这张表里。
     </p>
 
-    <div class="pitch-points">
-      <div class="pitch-point rv"><i></i><div>
-        <b>归因到 9 类细原因 + 子维度</b>
-        <span>平台只给「七天无理由 / 描述不符」，颗粒度不够指导动作。规则引擎把差评原文归到可执行的层级。</span>
-      </div></div>
-      <div class="pitch-point rv"><i></i><div>
-        <b>结论可回溯，不给编造的数字</b>
-        <span>每个百分比都能追到查询、公式与买家原话；没做过对照实验的原因，就标「待验证」，不硬凑效果。</span>
-      </div></div>
-      <div class="pitch-point rv"><i></i><div>
-        <b>财务闭环：省下的钱算到成本项</b>
-        <span>退货率降 1 个点，退回运费、包装耗材、二次销售折价、客服工时各减多少，多久回本。</span>
-      </div></div>
+    <!-- 首屏只留大字与两行小字；下面这块等用户有交互（滚动 / 鼠标移动 / 触摸）才浮现 -->
+    <div class="pitch-more" id="pitchMore">
+      <div class="pitch-grid">
+        <div class="pitch-point">
+          <b>多原因细归因</b>
+          <span>平台只给「七天无理由 / 描述不符」这层粗原因，规则引擎把差评原文归到 9 类细原因与子维度。</span>
+        </div>
+        <div class="pitch-point">
+          <b>RAG 检索增强</b>
+          <span>BM25 倒排表抓精确词，字符级 TF-IDF 抓语义相近；两路按 RRF 融合，召回买家原话做证据。</span>
+        </div>
+        <div class="pitch-point">
+          <b>财务闭环</b>
+          <span>退货率降 1 个点，退回运费、包装耗材、二次销售折价、客服工时各减多少，多久回本。</span>
+        </div>
+        <div class="pitch-point">
+          <b>结论可回溯</b>
+          <span>每个百分比都能追到查询、公式与买家原话；没做过对照实验的原因，就标「待验证」。</span>
+        </div>
+      </div>
+      <div class="pitch-foot">Python · Flask · pandas · DeepSeek · BM25 + 向量 · SSE</div>
     </div>
-
-    <div class="pitch-foot rv">Flask · pandas · 规则归因 · BM25 + 向量混合检索 · 第十七届三创赛跨境电商实战赛</div>
   </section>
 
   <section class="gate-form">
@@ -121,6 +126,19 @@
     });
   }, { threshold: 0.25, rootMargin: "0px 0px -10% 0px" });
   items.forEach(function (el) { io.observe(el); });
+})();
+
+/* 首屏只给大字与两行小字。下面那块能力清单等用户真正动了才出现：
+   滚动、移动鼠标、触摸、按键、点击，任意一种都算。 */
+(function () {
+  var pitch = document.getElementById("gatePitch");
+  if (!pitch) return;
+  var events = ["wheel", "scroll", "pointermove", "keydown", "touchstart", "click"];
+  function engage() {
+    pitch.classList.add("engaged");
+    events.forEach(function (k) { window.removeEventListener(k, engage, true); });
+  }
+  events.forEach(function (k) { window.addEventListener(k, engage, true); });
 })();
 </script>
 

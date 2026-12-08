@@ -109,6 +109,17 @@ async function main() {
   } else if (scenario === "logindemo") {
     await go(BASE + "/login");
     await ev(`document.getElementById('demoToggle').click()`, 600);
+  } else if (scenario === "loginactive") {
+    await go(BASE + "/login");
+    await ev(`window.dispatchEvent(new PointerEvent('pointermove', {bubbles:true}))`, 1000);
+  } else if (scenario === "loginhover") {
+    await go(BASE + "/login");
+    await S("DOM.enable");
+    await S("CSS.enable");
+    const { root } = await S("DOM.getDocument", { depth: -1 });
+    const { nodeId } = await S("DOM.querySelector", { nodeId: root.nodeId, selector: "#pitchTitle" });
+    if (nodeId) await S("CSS.forcePseudoState", { nodeId, forcedPseudoClasses: ["hover"] });
+    await sleep(900);
   } else {
     await go(BASE + "/login");
     await ev(`(() => {

@@ -73,73 +73,91 @@ button { cursor: pointer; border: none; background: none; }
 }
 
 .brand {
-  display: flex;
-  align-items: baseline;
-  gap: 10px;
   font-size: 13px;
-  letter-spacing: .16em;
+  font-style: italic;
+  letter-spacing: .03em;
   color: var(--muted);
-  text-transform: uppercase;
 }
+.brand em { font-style: italic; color: var(--ink-2); }
 
-.brand strong {
-  font-size: 15px;
-  letter-spacing: .08em;
-  color: var(--ink);
-  font-weight: 600;
-}
-
+/* 大字是首屏唯一的主角：字号拉大，鼠标放上去轻微放大，
+   transform-origin 钉在左侧，行尾不会被推出容器。 */
 .gate-pitch h1 {
   margin: 0;
-  font-size: 40px;
-  line-height: 1.32;
+  font-size: clamp(40px, 4.15vw, 64px);
+  line-height: 1.26;
   font-weight: 600;
-  letter-spacing: -.01em;
+  letter-spacing: -.02em;
+  transform-origin: 0 50%;
+  transition: transform .55s cubic-bezier(.2, .7, .3, 1);
+  cursor: default;
 }
+.gate-pitch h1:hover { transform: scale(1.045); }
+/* .rv.in 的 transform:none 比上面这条更具体，会把放大盖掉；这里用同等具体的选择器压回去 */
+html.js .gate-pitch h1.rv.in:hover { transform: scale(1.045); }
 
 .gate-pitch h1 em {
   font-style: normal;
   color: var(--accent);
-  border-bottom: 3px solid rgba(180, 85, 63, .22);
-  padding-bottom: 2px;
+  border-bottom: 4px solid rgba(180, 85, 63, .2);
+  padding-bottom: 1px;
 }
 
 .gate-pitch .lede {
   margin: 0;
-  max-width: 30em;
+  max-width: 32em;
   color: var(--ink-2);
   font-size: 15px;
+  line-height: 1.9;
 }
 
-.pitch-points {
+/* 首屏之后的内容：初始不可见，也不接受指针事件；有交互后整块淡入。 */
+.pitch-more {
+  opacity: 0;
+  transform: translateY(18px);
+  transition: opacity .62s cubic-bezier(.2, .7, .3, 1),
+              transform .62s cubic-bezier(.2, .7, .3, 1);
+  pointer-events: none;
+}
+html.js .gate-pitch.engaged .pitch-more {
+  opacity: 1;
+  transform: none;
+  pointer-events: auto;
+}
+html:not(.js) .pitch-more { opacity: 1; transform: none; }
+
+.pitch-grid {
   display: grid;
-  gap: 14px;
-  margin-top: 6px;
-  max-width: 34em;
+  grid-template-columns: 1fr 1fr;
+  column-gap: 30px;
+  row-gap: 15px;
+  max-width: 43em;
 }
-
 .pitch-point {
-  display: grid;
-  grid-template-columns: 3px 1fr;
-  gap: 14px;
-  align-items: start;
+  padding-bottom: 12px;
+  border-bottom: 1px solid var(--line-2);
+  transition: transform .18s;
 }
-
-.pitch-point i {
+.pitch-point:hover { transform: translateY(-2px); }
+.pitch-point b {
   display: block;
-  height: 100%;
-  min-height: 34px;
-  background: linear-gradient(var(--line), transparent);
+  font-weight: 600;
+  font-size: 13.5px;
+  color: var(--ink);
+  margin-bottom: 2px;
 }
-
-.pitch-point b { display: block; font-weight: 600; font-size: 14px; }
-.pitch-point span { color: var(--muted); font-size: 13px; }
+.pitch-point span { color: var(--muted); font-size: 12.5px; line-height: 1.85; }
 
 .pitch-foot {
-  margin-top: 8px;
-  font-size: 12px;
+  margin-top: 6px;
+  font-size: 11.5px;
   color: var(--muted);
-  letter-spacing: .04em;
+  letter-spacing: .05em;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .gate-pitch h1:hover { transform: none; }
+  .pitch-more { transition: none; }
 }
 
 .gate-form {
