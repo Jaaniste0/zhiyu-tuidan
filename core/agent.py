@@ -360,11 +360,13 @@ class StoreAgent:
         ad = advice_mod.for_reason(code, self.ab, subs[0] if subs else None)
         blocks.append(h("整改动作"))
         blocks.append(p(ad["title"]))
-        blocks.append(ul([f"{a['act']}（{a['where']}）" for a in ad["actions"][:3]]))
+        blocks.append(ul([f"{a['act']}（{a['where']}）" for a in ad["actions"]]))
         blocks.append(quote(ad["actions"][0]["script"], "可直接念的话术"))
         eff = ad.get("effect") or {}
         if eff.get("basis") == "measured":
-            blocks.append(note(f"效果依据（实测）：{eff.get('note')}"))
+            blocks.append(note(f"效果依据（本店实测）：{eff.get('note')}"))
+        elif eff.get("basis") == "external":
+            blocks.append(note(f"效果依据（外部参照）：{eff.get('note')}"))
         else:
             blocks.append(note("效果依据：该类未做过对照实验，不给预估数字，标「待验证」。"))
         blocks.append(note(f"落地成本：{ad['cost']} · 责任人：{ad['owner']}"))
@@ -636,10 +638,12 @@ class StoreAgent:
             ad = advice_mod.for_reason(r["code"], self.ab)
             blocks.append(h(f"{i}. {r['name']}（可回收损耗 {MONEY(r['impact'])}，占全部损耗 {PCT(r['impact_share'])}）"))
             blocks.append(p(f"{ad['title']}。{ad['why']}"))
-            blocks.append(ul([f"{a['act']}：{a['script']}" for a in ad["actions"][:2]]))
+            blocks.append(ul([f"{a['act']}：{a['script']}" for a in ad["actions"][:3]]))
             eff = ad.get("effect") or {}
             if eff.get("basis") == "measured":
-                blocks.append(note(f"效果依据：{eff.get('note')}"))
+                blocks.append(note(f"效果依据（本店实测）：{eff.get('note')}"))
+            elif eff.get("basis") == "external":
+                blocks.append(note(f"效果依据（外部参照）：{eff.get('note')}"))
             else:
                 blocks.append(note("效果依据：未做对照实验，此处不给预估数字。"))
             blocks.append(note(f"投入：{ad['cost']} · 责任：{ad['owner']}"))

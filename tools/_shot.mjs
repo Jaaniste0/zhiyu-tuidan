@@ -110,6 +110,15 @@ async function main() {
     })()`, 3200);
   }
 
+  if (scenario === "advice") {
+    await ev(`(() => {
+      const i = document.getElementById('input');
+      i.value = '我现在该改哪里？';
+      document.getElementById('sendBtn').click();
+      return 1;
+    })()`, 4600);
+  }
+
   if (scenario === "fin") {
     await ev(`document.querySelector(".rail-btn[data-view='fin']").click()`, 1400);
   }
