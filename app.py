@@ -33,7 +33,20 @@ from flask import (Flask, Response, redirect, render_template, request, send_fil
                    session, stream_with_context, url_for)
 from flask_restful import Api, Resource
 
-from core import agent as agent_mod
+
+def _preload_dense_deps():
+    """sklearn 冷导入约 3.3 秒，是稠密索引唯一的真实成本。
+    在 pandas 装载之前就把它拉起来，两段导入并行，等第一次检索时已经就位。"""
+    try:
+        from sklearn.feature_extraction.text import TfidfVectorizer  # noqa: F401
+        from sklearn.preprocessing import normalize  # noqa: F401
+    except Exception:  # noqa: BLE001
+        pass
+
+
+threading.Thread(target=_preload_dense_deps, name="preload-sklearn", daemon=True).start()
+
+from core import agent as agent_mod  # noqa: E402  (顺序有意为之：先起预载线程)
 from core import charts, data_loader, metrics, rag
 
 BASE = os.path.dirname(os.path.abspath(__file__))
@@ -357,8 +370,9 @@ class ChatResource(Resource):
 
         resp = Response(stream_with_context(gen()), mimetype="text/event-stream")
         resp.headers["Cache-Control"] = "no-cache"
-        resp.headers["Connection"] = "keep-alive"
         resp.headers["X-Accel-Buffering"] = "no"
+        # 不要自己加 Connection: keep-alive。Werkzeug 开发服务器走 HTTP/1.0，
+        # 发完响应就关连接，写着 keep-alive 会让客户端在旧连接上等下一个响应等到超时。
         return resp
 
 

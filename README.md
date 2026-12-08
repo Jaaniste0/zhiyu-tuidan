@@ -151,28 +151,32 @@ data: [DONE]
 | `/api/state` | 每次刷新都重算 KPI/归因/子维度 | 0.6 ms | 按数据集版本号缓存，换表即失效 |
 | 出图 | 每次 161 ms + 冷导入 matplotlib 1.3 s | 0.5 ms | PNG 字节按「版本 + 周期」缓存，matplotlib 后台预热 |
 | SSE | 块间 `sleep` 20–50 ms 假装打字 | 无 sleep | 打字机观感移到前端动画，不占用网络时间 |
-| 冷启动 | 装载 + 建索引 4.9 s 阻塞启动 | 0.55 s 即可服务 | 稠密索引后台线程建，首次用到时 join |
+| 冷启动 | 装载 + 建索引 4.9 s 阻塞启动，首问要等 2 s | 0.59 s 即可服务，首问 31 ms | 稠密索引后台线程建；sklearn 导入与 pandas 导入并行 |
 
 `python tools/bench.py` 实测（test client，不含网络）：
 
 ```
-模块导入（含 pandas）       3690.7 ms
-首次装载 + 稀疏索引          553.4 ms    解析 283 ms / BM25 260 ms
-稠密索引（后台线程）       3921.4 ms    实际 4105 ms（含 sklearn 冷导入）
+模块导入（含 pandas）       3832.3 ms
+首次装载 + 稀疏索引          585.4 ms    解析 317 ms / BM25 261 ms
+稠密索引（后台线程）       2141.9 ms    实际 2314 ms（含 sklearn 冷导入）
 
 接口                                 首次        稳态中位数
-/api/state                    58.7 ms       0.6 ms
-/api/finance (delta=5)        24.2 ms       3.4 ms
-/api/chart/attribution.png   285.8 ms       0.7 ms
+/api/state                    94.4 ms       0.6 ms
+/api/finance (delta=5)        39.7 ms       3.6 ms
+/api/chart/attribution.png   293.1 ms       0.5 ms
 
 提问                意图              整轮计算      SSE首块      SSE完成
-为什么皮衣退货高？         why           22.8 ms     0.6 ms    18.7 ms
-能省多少钱？            finance        10.9 ms     0.8 ms    11.1 ms
-主因是怎么变的？          compare       40.9 ms     1.1 ms    44.7 ms
-看看尺码的差评原文         evidence       9.3 ms     0.6 ms     6.0 ms
+为什么皮衣退货高？         why           20.6 ms     0.6 ms    17.2 ms
+能省多少钱？            finance        8.9 ms     0.7 ms     8.3 ms
+主因是怎么变的？          compare       33.1 ms     0.7 ms    32.9 ms
+看看尺码的差评原文         evidence       9.0 ms     0.6 ms     5.5 ms
+
+上传 xlsx（1,200 行 / 201 KB）：856.3 ms    重置回演示集：662.6 ms
 ```
 
-首块 0.6–1.1 ms、整轮 6–45 ms，是这轮优化最直观的收益：提问的即时感来自这里，而不是来自把文字拆得更碎。
+首块 0.6–0.7 ms、整轮 5–33 ms，是这轮优化最直观的收益：提问的即时感来自这里，而不是来自把文字拆得更碎。
+
+「模块导入」那 3.8 s 里 pandas 占 2.5 s，是装载层的硬成本，没有做延迟导入——上传表格是本系统的第一个动作，把它藏到后台只是把等待挪个地方。相比之下，matplotlib 与 requests 都改成了真正用到时才导入，这两项合计省掉约 1.9 s。
 
 `tools/bench.py` 的数字只认服务端处理成本，不含 DNS/TLS/浏览器渲染——这类开销在这套部署方式下不构成瓶颈，写进来反而让对比失真。
 
