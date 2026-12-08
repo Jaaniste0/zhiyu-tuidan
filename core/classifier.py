@@ -25,6 +25,7 @@ import re
 from functools import lru_cache
 from typing import Dict, Iterable, List, Optional, Sequence, Tuple
 
+from core import features
 from core.fastmatch import Automaton
 
 # --------------------------------------------------------------------- 原因定义
@@ -228,6 +229,19 @@ FALLBACK_SUBTYPE = {
 
 _TOKEN_RE = re.compile(r"[\u4e00-\u9fa5A-Za-z0-9]+")
 
+# 规则把话说满的阈值。规则置信低于它才让学习层接手，依据见 tools/experiment.py：
+# τ=0.75 时规则覆盖 70.2% 的样本且零误判，再抬高只降覆盖、不涨准确率。
+RULE_GATE = 0.75
+# 模型接手的两个前置条件：文本得有足够多训练时见过的片段，且模型自己也得有把握。
+MODEL_MIN_COVERAGE = 0.20
+MODEL_MIN_CONF = 0.25
+
+
+def _learned():
+    """延迟导入：core/learned.py 反过来要用本模块的词表与口径，模块级导入会成环。"""
+    from core import learned
+    return learned.get()
+
 
 # --------------------------------------------------------------------- 匹配器
 # 词表 → 自动机，模块导入时建一次。单条文本的匹配复杂度从
@@ -304,8 +318,16 @@ def image_scores(features: Optional[dict]) -> Dict[str, float]:
 
 
 def classify(text: str, coarse_reason: str = "", image_features: Optional[dict] = None,
-             temperature: float = 1.1, cat1: str = "") -> dict:
-    """单条差评归因。返回 label / subtype / confidence / 三路分数 / 证据。"""
+             temperature: float = 1.1, cat1: str = "", use_model: bool = True) -> dict:
+    """单条差评归因。返回 label / subtype / confidence / 三路分数 / 证据。
+
+    两段式：规则先答，答不确定时交给学习层。
+        规则的强项是可解释——每一个判定都能指到具体哪几个词。
+        它的短板在「一句里塞了两个抱怨」时暴露：各原因权重相加取最大，
+        后一句套话的权重常常压过主诉。实测 77 条判错样本几乎全是这一类。
+        所以这里不是「模型替换规则」，而是：规则有把握就听规则（覆盖 70%），
+        没把握才让模型接手（约 30%），模型也含糊就还是退回规则。
+    """
     ts, hits = text_scores(text)
     ims = image_scores(image_features)
     prior = COARSE_PRIOR.get(coarse_reason or "", {})
@@ -321,6 +343,7 @@ def classify(text: str, coarse_reason: str = "", image_features: Optional[dict] 
             "label": "OTHER", "name": REASON_DEFS["OTHER"]["name"], "subtype": "信号不足",
             "confidence": 0.34, "scores": total, "evidence": [], "channels": {"text": 0, "prior": 0, "image": 0},
             "note": "三路信号均未命中，归入其他并标记低置信",
+            "decided_by": "rule", "model_terms": [], "mixed_with": [],
         }
 
     # softmax
@@ -330,15 +353,44 @@ def classify(text: str, coarse_reason: str = "", image_features: Optional[dict] 
 
     label = max(probs, key=probs.get)
     subtype = _pick_subtype(label, text, cat1)
-    evidence = [{"word": w, "weight": LEXICON[label][w]} for w in hits.get(label, [])[:6]]
 
-    # 次优原因与最优差距过小 → 判定为混因，置信度如实反映
+    # 次优原因与最优差距过小 → 判定为混因，置信度如实反映。
+    # 注意「混因」描述的是**这句话本身**同时指向多个原因，是文本属性，
+    # 与最终由规则还是模型拍板无关，所以它一律按规则三路分数算，
+    # 不跟着模型置信度走——否则同一份数据的混因条数会随模型有无而跳变。
     ranked = sorted(probs.items(), key=lambda kv: kv[1], reverse=True)
     mixed = len(ranked) > 1 and ranked[1][1] >= ranked[0][1] * 0.72
     # 置信度是「规则命中强度归一化」，不是概率校准值；上限 0.95，避免呈现虚假确定性
     conf = round(min(probs[label], 0.95), 3)
     if mixed:
         conf = round(min(conf, 0.72), 3)
+    mixed_with = [r for r, p in ranked[1:3] if p >= ranked[0][1] * 0.60] if mixed else []
+
+    decided_by = "rule"
+    model_terms: List[str] = []
+
+    # ---------------- 规则没把握：请模型接手 ----------------
+    if use_model and conf < RULE_GATE:
+        mdl = _learned()
+        if mdl is not None:
+            # 文本只分析一遍：桶频次、片段、词表命中三样东西在这里一次算齐，
+            # 再分发给覆盖率判断、特征拼装和证据挑选，避免同一句话拆三遍。
+            counts, by_bucket = features.analyze(text)
+            ctx = {"counts": counts, "by_bucket": by_bucket, "ts": ts, "hits": hits}
+            if mdl.coverage(ctx) >= MODEL_MIN_COVERAGE:
+                mp = mdl.predict(text, coarse_reason, cat1, ctx=ctx)
+                if mp["confidence"] >= MODEL_MIN_CONF:
+                    label = mp["label"]
+                    conf = mp["confidence"]
+                    probs = mp["probs"]
+                    subtype = _pick_subtype(label, text, cat1)
+                    decided_by = "model"
+                    model_terms = mp["terms"]
+
+    evidence = [{"word": w, "weight": LEXICON[label][w], "src": "rule"}
+                for w in hits.get(label, [])[:6]]
+    # 模型判的那些条，把「靠哪些片段判的」也放进证据，前端和导出都能看到依据
+    evidence += [{"word": g, "weight": None, "src": "model"} for g in model_terms]
 
     return {
         "label": label,
@@ -353,7 +405,9 @@ def classify(text: str, coarse_reason: str = "", image_features: Optional[dict] 
             "prior": round(prior.get(label, 0.0), 2),
             "image": round(ims[label], 2),
         },
-        "mixed_with": [r for r, p in ranked[1:3] if p >= ranked[0][1] * 0.60] if mixed else [],
+        "decided_by": decided_by,
+        "model_terms": model_terms,
+        "mixed_with": mixed_with,
     }
 
 
@@ -399,9 +453,10 @@ def _classify_cached(text: str, coarse: str, cat1: str):
     r = classify(text, coarse, None, cat1=cat1)
     return (
         r["label"], r["name"], r["subtype"], r["confidence"],
-        tuple((e["word"], e["weight"]) for e in r["evidence"]),
+        tuple((e["word"], e["weight"], e["src"]) for e in r["evidence"]),
         (r["channels"]["text"], r["channels"]["prior"], r["channels"]["image"]),
         tuple(r["mixed_with"]),
+        r["decided_by"], tuple(r["model_terms"]),
     )
 
 
@@ -411,18 +466,21 @@ def classify_many(reviews: Sequence[str], coarses: Sequence[str],
     批量归因，返回可直接挂到 DataFrame 上的列字典。
     相比逐行 iterrows + classify，省掉 Series 构造与重复文本的重复计算。
     """
-    labels, names, subtypes, confs, evid, chans, mixed = [], [], [], [], [], [], []
+    labels, names, subtypes, confs, evid, chans, mixed, by = (
+        [], [], [], [], [], [], [], [])
     for rv, co, c1 in zip(reviews, coarses, cat1s):
-        lb, nm, st, cf, ev, ch, mx = _classify_cached(
+        lb, nm, st, cf, ev, ch, mx, db, mt = _classify_cached(
             rv or "", co or "", c1 or ""
         )
         labels.append(lb)
         names.append(nm)
         subtypes.append(st)
         confs.append(cf)
-        evid.append([{"word": w, "weight": wt} for w, wt in ev])
-        chans.append({"text": ch[0], "prior": ch[1], "image": ch[2]})
+        evid.append([{"word": w, "weight": wt, "src": s} for w, wt, s in ev])
+        chans.append({"text": ch[0], "prior": ch[1], "image": ch[2],
+                      "decided_by": db, "model_terms": list(mt)})
         mixed.append(list(mx))
+        by.append(db)
     return {
         "归因": labels,
         "归因名称": names,
@@ -431,6 +489,7 @@ def classify_many(reviews: Sequence[str], coarses: Sequence[str],
         "归因证据": evid,
         "归因通道": chans,
         "混因": mixed,
+        "归因依据": by,
     }
 
 
@@ -448,6 +507,7 @@ def classify_rows(rows: Iterable[dict]) -> List[dict]:
             "归因证据": res["evidence"],
             "归因通道": res["channels"],
             "混因": res["mixed_with"],
+            "归因依据": res["decided_by"],
         })
         out.append(merged)
     return out

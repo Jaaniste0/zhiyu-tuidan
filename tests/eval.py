@@ -5,12 +5,16 @@
     python -m tests.eval
 
 覆盖：
-    1. 归因准确率（对 data/_ground_truth.csv）
-    2. 子维度一致率
+    1. 数据集与归因分工
+    2. 归因准确率（对 data/_ground_truth.csv）
     3. 主因迁移判定
     4. A/B 实测与区间
     5. 财务模型自洽性（单调性、恒等式）
     6. 混合检索的可复现性（同一 query 两次结果一致）
+    7. 建议库完整性
+    8. 意图路由
+    9. 润色层闸门（数字白名单 + 中文数词）
+   10. 学习层守门（证据出自原文 / 覆盖率闸门 / 可复现 / 关得掉）
 """
 
 from __future__ import annotations
@@ -64,6 +68,23 @@ def main():
         for name, n, a in per:
             bar = "█" * int(a / 4)
             print(f"    {name:<12} n={n:<4} {a:5.1f}%  {bar}")
+
+        # 两段式归因的分工：规则答有把握的，模型接剩下的
+        from core import learned
+        mdl = learned.get()
+        if mdl is not None:
+            ret = df[df["is_return"]]
+            n_rule = int((ret["归因依据"] == "rule").sum())
+            n_model = int((ret["归因依据"] == "model").sum())
+            m = learned.meta()
+            print(f"\n  归因分工：规则 {n_rule:,} 条（{n_rule / max(1, n_rule + n_model) * 100:.1f}%）"
+                  f" · 模型 {n_model:,} 条")
+            print(f"  模型：字符 n-gram + 规则特征 → 线性 SVM · 训练 {m.get('n_train', 0):,} 条"
+                  f" · 分组 5 折 {m.get('grouped_cv_acc', 0):.2f}%"
+                  f" · 温度 T={m.get('temperature')}")
+            print("  注：演示集由模板生成（3,011 行只对应 1,556 条不同原文），"
+                  "100% 是这份数据的上限，\n      不代表真实商家数据上的水平；"
+                  "可复现的对比过程见 tools/experiment.py。")
     else:
         print("  （无标注真值文件，跳过准确率）")
 
@@ -192,6 +213,68 @@ def main():
         print(f"  {'拦截' if blocked else '漏过'}  {bad_text}   ← {why}")
         assert blocked, f"闸门漏过：{bad_text}"
     print("  三类违规输出全部拦截，退回模板文案")
+
+    # ---------------------------------------------------------------- 学习层
+    hr("10. 学习层守门（不是测准确率，是测「不许它编、不许它越界」）")
+    from core import learned  # noqa: E402  (只在需要时导入，避免纯规则模式下也去读模型)
+
+    mdl = learned.get()
+    if mdl is None:
+        print("  学习层未启用（ZY_MODEL=0 或模型文件缺失）——上一节的归因会退回纯规则，属预期")
+    else:
+        meta = mdl.info()
+        assert meta["classes"] == 9, f"类别数应为 9，实际 {meta['classes']}"
+        assert meta["features"] == meta["text_features"] + learned.N_RULE, \
+            "特征数应等于文本桶数 + 规则特征数"
+        print(f"  模型自洽：{meta['classes']} 类 · 文本特征 {meta['text_features']} · "
+              f"总特征 {meta['features']} · 门控 {meta['gate']}")
+
+        # (a) 证据必须出自原文。哈希冲突最容易在这里出问题：
+        #     早期版本用「桶 → 代表片段」反查，报出过原文里根本没有的「小了掉」。
+        ret = df[df["is_return"]]
+        bad = []
+        seen = 0
+        for tx, co, c1 in zip(ret["review"].astype(str), ret["coarse_reason"].fillna("").astype(str),
+                              ret["cat1"].astype(str)):
+            r = classifier.classify(tx, co, cat1=c1)
+            if r["decided_by"] != "model":
+                continue
+            seen += 1
+            for term in r["model_terms"]:
+                if term not in tx:
+                    bad.append((tx, term))
+            if seen >= 400:
+                break
+        print(f"  证据出自原文：抽查 {seen} 条模型判定，超纲片段 {len(bad)} 个")
+        assert not bad, f"模型报出了原文里没有的片段：{bad[:3]}"
+
+        # (b) 覆盖率闸门。模型没见过的措辞，文本特征会几乎全空，
+        #     这时它的判断没有依据，必须让回规则。
+        alien = "鰉鱻麤龘靐齉爩" * 2
+        cov = mdl.coverage(mdl.analyze(alien))
+        r = classifier.classify(alien, "", cat1="服饰")
+        print(f"  生僻措辞：覆盖率 {cov:.2f} · 判定来源 {r['decided_by']}"
+              f"（覆盖率 < {classifier.MODEL_MIN_COVERAGE:.2f} 时必须回规则）")
+        assert cov < classifier.MODEL_MIN_COVERAGE, "这句本该是模型没见过的措辞"
+        assert r["decided_by"] == "rule", "覆盖率不足时不该听模型的"
+
+        # (c) 判定可复现：同一句跑两次必须一模一样（这是选规则主导的全部理由）
+        one = ret["review"].iloc[0]
+        a = classifier.classify(one, "", cat1="服饰")
+        b = classifier.classify(one, "", cat1="服饰")
+        assert (a["label"], a["confidence"], a["decided_by"]) == \
+               (b["label"], b["confidence"], b["decided_by"]), "同一输入两次判定不一致"
+        print(f"  可复现：{a['name']} · {a['confidence']} · 由{a['decided_by']}判定（两次一致）")
+
+        # (d) 关得掉。模型文件坏了、或者想对比纯规则，都必须能整体退回去。
+        old = learned._OFF
+        try:
+            learned._OFF = True
+            off = classifier.classify(one, "", cat1="服饰")
+            assert off["decided_by"] == "rule", "关掉学习层后不该再有 model 判定"
+        finally:
+            learned._OFF = old
+        print("  降级：ZY_MODEL=0 时整体退回纯规则，不抛异常")
 
     print("\n全部检查通过。\n")
 

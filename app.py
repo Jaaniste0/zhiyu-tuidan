@@ -234,6 +234,9 @@ def need(*caps):
 
 _warm_lock = threading.Lock()
 _warm_done = False
+# 预热真正结束的信号。_warm_done 只表示「有人在做了」，基准脚本要等的是这一件事做完，
+# 否则会把 matplotlib 冷导入的开销算进第一个提问里（实测能差出一个数量级）。
+_warm_ready = threading.Event()
 
 
 def _warm_charts():
@@ -248,6 +251,8 @@ def _warm_charts():
         charts._pyplot()
     except Exception:  # noqa: BLE001
         pass
+    finally:
+        _warm_ready.set()
 
 
 # --------------------------------------------------------------------- 页面
@@ -313,6 +318,32 @@ class MeResource(Resource):
 
 
 # --------------------------------------------------------------------- 状态
+def _model_info() -> dict:
+    """归因模型的构成与成绩。放进 /api/state，界面和答辩都能直接指给人看。
+
+    这里的数字全部来自训练脚本落盘的 model.json（分组交叉验证成绩），
+    不是运行时现算的——现算一套、训练一套，迟早对不上。
+    """
+    from core import learned
+    mdl = learned.get()
+    if mdl is None:
+        return {"available": False}
+    info = dict(mdl.info())
+    meta = learned.meta()
+    # 只统计退货单：非退货行没有归因，算进去会把「规则判定」的条数虚高
+    ret = STATE.df[STATE.df["is_return"]] if "is_return" in STATE.df else STATE.df
+    by = ret.get("归因依据")
+    info.update({
+        "available": True,
+        "trained_at": meta.get("trained_at"),
+        "grouped_cv_acc": meta.get("grouped_cv_acc"),
+        "n_train": meta.get("n_train"),
+        "by_rule": int((by == "rule").sum()) if by is not None else 0,
+        "by_model": int((by == "model").sum()) if by is not None else 0,
+    })
+    return info
+
+
 def _state_core() -> dict:
     """与请求者无关的计算部分：进缓存，同一份数据只算一次。"""
     def build():
@@ -329,6 +360,7 @@ def _state_core() -> dict:
             "ab": ag.ab,
             "report": STATE.report,
             "rag": STATE.retriever.info(),
+            "model": _model_info(),
             "compare": metrics.compare_periods(STATE.df, ag.baseline, per),
             "loaded_at": STATE.loaded_at,
         }
@@ -375,6 +407,12 @@ def _sse(payload) -> str:
 # 30-45 ms 是试出来的：再快就看不出是流式，再慢就变成等。
 # 首块不受影响——第一句永远是立即到的。
 STREAM_GAP = float(os.environ.get("STREAM_GAP_MS", "40")) / 1000.0
+
+# 但固定 40 ms 有个毛病：回答越长，末端越慢。一轮 13 个块就是 520 ms 的纯等待，
+# 比计算本身（25 ms）贵二十倍，用户最后一条要等到半秒后才出来。
+# 所以给每一轮一个总预算，按块数平摊：块多的时候每块间隔变小，
+# 观感仍是逐条出现，但整轮的下限被钉在预算上。
+STREAM_BUDGET = float(os.environ.get("STREAM_BUDGET_MS", "180")) / 1000.0
 
 # --------------------------------------------------------------------- 润色层
 # 规则引擎算完立刻推全部块（首块 0.6 ms），大模型润色走的是「后补一句」的路子：
@@ -455,10 +493,14 @@ class ChatResource(Resource):
                 th = threading.Thread(target=_run, name="llm-polish", daemon=True)
                 th.start()
 
+            # 间隔按块数平摊，避免长回答越拖越久（见 STREAM_BUDGET 的说明）
+            gap = STREAM_GAP
+            if STREAM_BUDGET > 0 and len(blocks) > 1:
+                gap = min(STREAM_GAP, STREAM_BUDGET / (len(blocks) - 1))
             for i, b in enumerate(blocks):
                 yield _sse({"type": "block", "index": i, "block": b})
-                if i + 1 < len(blocks) and STREAM_GAP > 0:
-                    time.sleep(STREAM_GAP)
+                if i + 1 < len(blocks) and gap > 0:
+                    time.sleep(gap)
 
             # 润色结果作为独立事件后补。超时就不推——少一句话比多等一句好。
             if th is not None:

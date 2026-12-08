@@ -208,8 +208,10 @@ def build_dataset(source=None, filename: str = "reviews_demo.csv") -> dict:
         df["cat1"].to_numpy()[mask],
     )
     blank = {"归因": "", "归因名称": "", "归因子类": "", "置信度": 0.0,
-             "归因证据": lambda: [], "归因通道": lambda: {}, "混因": lambda: []}
-    for col in ("归因", "归因名称", "归因子类", "置信度", "归因证据", "归因通道", "混因"):
+             "归因证据": lambda: [], "归因通道": lambda: {}, "混因": lambda: [],
+             "归因依据": "rule"}
+    for col in ("归因", "归因名称", "归因子类", "置信度", "归因证据", "归因通道",
+                "混因", "归因依据"):
         empty = blank[col]
         if callable(empty):
             seq = [empty() for _ in range(n_all)]

@@ -17,6 +17,7 @@ data/accounts.json
 # 中间产物
 out/*.png
 out/*.csv
+out/*.log
 !docs/screenshots/*.png
 
 .DS_Store

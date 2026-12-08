@@ -51,6 +51,13 @@ def bench_app(quick: bool = False):
     m.STATE.ensure()
     t_boot = time.perf_counter() - t0
 
+    # 装载完会起两个后台线程（matplotlib 冷导入、稠密索引），它们跟请求抢 GIL。
+    # 不等它们结束就开测，第一个提问会被算成几十上百毫秒甚至 1.6 s——那不是代码
+    # 变慢了，是预热还没做完。基准只认稳态成本，所以这里先把两件事等过去。
+    t0 = time.perf_counter()
+    m._warm_ready.wait(timeout=30)
+    t_warm = time.perf_counter() - t0
+
     c = m.app.test_client()
     c.post("/api/login", json={"username": "laoban", "password": "123456", "role": "owner"})
 
@@ -65,6 +72,7 @@ def bench_app(quick: bool = False):
         m.STATE.retriever.ensure_dense()
         print(f"  稠密索引（后台线程）      {ms(time.perf_counter() - t)}   "
               f"实际 {m.STATE.retriever.dense_ms} ms（含 sklearn 冷导入）")
+    print(f"  后台预热（出图中文字体）  {ms(t_warm)}   等它结束再计时，否则与请求抢 GIL")
     print()
 
     print(f"  {'接口':<26}{'首次':>11}{'稳态中位数':>13}")
@@ -91,10 +99,12 @@ def bench_app(quick: bool = False):
     cases = [("为什么皮衣退货高？", "why"), ("能省多少钱？", "finance"),
              ("主因是怎么变的？", "compare"), ("看看尺码的差评原文", "evidence")]
     for q, want in cases:
-        t = time.perf_counter()
+        # 整轮计算取稳态中位数：单发一次会被 GC 或缓存淘汰撞出 80 ms 的毛刺，
+        # 与接口那几行用同一套口径，才谈得上互相比较。
         r = c.post("/api/chat", json={"q": q, "stream": False})
-        total_json = time.perf_counter() - t
         intent = (r.get_json() or {}).get("data", {}).get("intent", want)
+        total_json = med(lambda: c.post("/api/chat", json={"q": q, "stream": False}),
+                         n=11, skip=4)
 
         t = time.perf_counter()
         resp = c.post("/api/chat", json={"q": q, "stream": True})

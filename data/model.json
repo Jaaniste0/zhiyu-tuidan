@@ -1,0 +1,75 @@
+{
+  "trained_at": "2026-12-08 23:54:05",
+  "n_train": 3011,
+  "n_unique_text": 1556,
+  "classes": [
+    "COLOR",
+    "CRAFT",
+    "DELAY",
+    "LOGISTICS",
+    "MATERIAL",
+    "MISSING",
+    "OTHER",
+    "SHED",
+    "SIZE"
+  ],
+  "grouped_cv_acc": 100.0,
+  "grouped_cv_per_class": {
+    "COLOR": [
+      835,
+      100.0
+    ],
+    "CRAFT": [
+      64,
+      100.0
+    ],
+    "DELAY": [
+      37,
+      100.0
+    ],
+    "LOGISTICS": [
+      419,
+      100.0
+    ],
+    "MATERIAL": [
+      120,
+      100.0
+    ],
+    "MISSING": [
+      14,
+      100.0
+    ],
+    "OTHER": [
+      5,
+      100.0
+    ],
+    "SHED": [
+      451,
+      100.0
+    ],
+    "SIZE": [
+      1066,
+      100.0
+    ]
+  },
+  "temperature": 1.0,
+  "gate": 0.75,
+  "hyper": {
+    "estimator": "LinearSVC",
+    "C": 1.0,
+    "class_weight": "balanced",
+    "min_df": 2
+  },
+  "features": {
+    "buckets": 262144,
+    "used": 1835,
+    "min_df": 2,
+    "ngram": [
+      1,
+      2,
+      3
+    ]
+  },
+  "text_features": 1835,
+  "data_fingerprint": "fa8c86aab425"
+}

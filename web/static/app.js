@@ -432,11 +432,23 @@
     // 换一台机器、换一天，导入同一份导出，指纹和结论都应当一模一样。
     var rp = el("div", "dcard");
     rp.appendChild(el("h4", null, "<span>可复现核验</span><span>确定性</span>"));
-    [
+    var mdl = S.state.model || {};
+    var rows2 = [
       ["数据指纹", r.fingerprint ? "<code>" + esc(r.fingerprint) + "</code>" : "—"],
-      ["归因方法", "关键词命中 + 平台粗标签先验 + 色相偏移 → softmax 取最大"],
+      ["归因方法", "规则三路打分（关键词 + 粗标签先验 + 色相偏移）→ softmax；规则没把握的少数交给离线模型，见下两行"],
       ["随机项", "无。同数据同参数必得同结论；润色层只改措辞，不参与计算"]
-    ].forEach(function (kv) {
+    ];
+    // 规则答不确定时会交给一个离线训好的线性模型接手。这里把「谁答了多少」
+    // 和「模型的分组交叉验证成绩」直接摆出来，评委不用问就能核对。
+    if (mdl.available) {
+      rows2.splice(2, 0,
+        ["判定分工", "规则 " + (mdl.by_rule || 0).toLocaleString() +
+          " 条 / 模型 " + (mdl.by_model || 0).toLocaleString() + " 条"],
+        ["模型", "字符 n-gram + 规则特征 → 线性 SVM · 分组 5 折 " +
+          (mdl.grouped_cv_acc != null ? mdl.grouped_cv_acc.toFixed(2) + "%" : "—") +
+          " · 训练 " + (mdl.n_train || 0).toLocaleString() + " 条"]);
+    }
+    rows2.forEach(function (kv) {
       var line = el("div", null,
         "<div style='font-size:11.5px;color:var(--muted);letter-spacing:.04em;margin-bottom:1px'>" +
         kv[0] + "</div>" +
