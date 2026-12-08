@@ -1,0 +1,151 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>智愈退单 · 直播退货诊断 Agent</title>
+<link rel="stylesheet" href="{{ url_for('static', filename='app.css') }}">
+</head>
+<body>
+
+<div class="gate">
+
+  <section class="gate-pitch">
+    <div class="brand"><strong>智愈退单</strong><span>Zhiyu Tuidan</span></div>
+
+    <h1>把每一笔退货，<br>算成<em>能改的那一句话</em>。</h1>
+
+    <p class="lede">
+      海宁中小商户的直播间里，退货不是概率问题，是信息问题。
+      哪一类原因在涨、涨在哪个 SKU、买家原话怎么说、改哪句口播能压下去多少——
+      这些都能从你已经导出的那张订单评价表里算出来。
+    </p>
+
+    <div class="pitch-points">
+      <div class="pitch-point"><i></i><div>
+        <b>归因到 9 类细原因 + 子维度</b>
+        <span>平台只给「七天无理由 / 描述不符」，颗粒度不够指导动作。规则引擎把差评原文归到可执行的层级。</span>
+      </div></div>
+      <div class="pitch-point"><i></i><div>
+        <b>结论可回溯，不给编造的数字</b>
+        <span>每个百分比都能追到查询、公式与买家原话；没做过对照实验的原因，就标「待验证」，不硬凑效果。</span>
+      </div></div>
+      <div class="pitch-point"><i></i><div>
+        <b>财务闭环：省下的钱算到成本项</b>
+        <span>退货率降 1 个点，退回运费、包装耗材、二次销售折价、客服工时各减多少，多久回本。</span>
+      </div></div>
+    </div>
+
+    <div class="pitch-foot">Flask · pandas · 规则归因 · BM25 + 向量混合检索 · 第十七届三创赛跨境电商实战赛</div>
+  </section>
+
+  <section class="gate-form">
+    <div class="login-card">
+      <h2>选择身份</h2>
+      <p class="sub">不同身份看到的东西不一样，权限在后端判定。</p>
+
+      <div class="roles" id="roles">
+        <button class="role" type="button" data-role="owner" aria-pressed="true">
+          <span class="role-dot"></span>
+          <span>
+            <span class="role-name">店主</span>
+            <span class="role-desc">全量数据 · 财务假设可改 · 导出整改报告</span>
+          </span>
+          <span class="role-tag">owner</span>
+        </button>
+        <button class="role" type="button" data-role="ops" aria-pressed="false">
+          <span class="role-dot"></span>
+          <span>
+            <span class="role-name">运营专员</span>
+            <span class="role-desc">跑归因 · 拿话术 · 看利润测算（投入只读）</span>
+          </span>
+          <span class="role-tag">ops</span>
+        </button>
+        <button class="role" type="button" data-role="service" aria-pressed="false">
+          <span class="role-dot"></span>
+          <span>
+            <span class="role-name">客服主管</span>
+            <span class="role-desc">看退货结构与差评原文 · 不管财务</span>
+          </span>
+          <span class="role-tag">service</span>
+        </button>
+      </div>
+
+      <form id="loginForm" autocomplete="off">
+        <div class="field">
+          <label for="username">账号</label>
+          <input id="username" name="username" placeholder="laoban" autocomplete="username">
+        </div>
+        <div class="field">
+          <label for="password">密码</label>
+          <input id="password" name="password" type="password" placeholder="123456" autocomplete="current-password">
+        </div>
+        <button class="btn btn-primary" type="submit">进入商家端</button>
+      </form>
+
+      <div class="alert" id="alert"></div>
+
+      <div class="hint-row">
+        <button class="link" id="demoToggle" type="button">演示账号</button>
+        <span>三个身份密码均为 123456</span>
+      </div>
+
+      <div class="accounts" id="accounts">
+        <button class="account-row" type="button" data-u="laoban"><span>店主 · 陈老板</span><code>laoban</code></button>
+        <button class="account-row" type="button" data-u="yunying"><span>运营 · 林专员</span><code>yunying</code></button>
+        <button class="account-row" type="button" data-u="kefu"><span>客服 · 周主管</span><code>kefu</code></button>
+      </div>
+    </div>
+  </section>
+</div>
+
+<script>
+(function () {
+  var current = "owner";
+  var alertBox = document.getElementById("alert");
+
+  function setRole(r) {
+    current = r;
+    document.querySelectorAll(".role").forEach(function (b) {
+      b.setAttribute("aria-pressed", b.dataset.role === r ? "true" : "false");
+    });
+  }
+
+  document.querySelectorAll(".role").forEach(function (b) {
+    b.addEventListener("click", function () { setRole(b.dataset.role); });
+  });
+
+  document.getElementById("demoToggle").addEventListener("click", function () {
+    document.getElementById("accounts").classList.toggle("show");
+  });
+
+  document.querySelectorAll(".account-row").forEach(function (b) {
+    b.addEventListener("click", function () {
+      var u = b.dataset.u;
+      document.getElementById("username").value = u;
+      document.getElementById("password").value = "123456";
+      setRole(u === "laoban" ? "owner" : (u === "yunying" ? "ops" : "service"));
+    });
+  });
+
+  document.getElementById("loginForm").addEventListener("submit", function (e) {
+    e.preventDefault();
+    alertBox.textContent = "";
+    var body = {
+      username: document.getElementById("username").value.trim(),
+      password: document.getElementById("password").value,
+      role: current
+    };
+    fetch("/api/login", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body)
+    }).then(function (r) { return r.json(); }).then(function (j) {
+      if (!j.ok) { alertBox.textContent = j.error || "登录失败"; return; }
+      location.href = "/";
+    }).catch(function () { alertBox.textContent = "网络异常，请重试"; });
+  });
+})();
+</script>
+</body>
+</html>

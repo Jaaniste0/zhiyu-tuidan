@@ -1,0 +1,734 @@
+/* 智愈退单 · 商家端前端
+   没有框架。数据全部来自后端算好的结构，前端只负责摆放与流式接收。 */
+
+(function () {
+  "use strict";
+
+  var S = {
+    state: null,
+    period: null,
+    view: "chat",
+    busy: false,
+    turn: 0
+  };
+
+  var $ = function (s, r) { return (r || document).querySelector(s); };
+  var $$ = function (s, r) { return Array.prototype.slice.call((r || document).querySelectorAll(s)); };
+
+  function el(tag, cls, html) {
+    var e = document.createElement(tag);
+    if (cls) e.className = cls;
+    if (html != null) e.innerHTML = html;
+    return e;
+  }
+
+  function esc(s) {
+    return String(s == null ? "" : s)
+      .replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+  }
+
+  function toast(msg, bad) {
+    var t = $("#toast");
+    t.textContent = msg;
+    t.className = "toast show" + (bad ? " bad" : "");
+    clearTimeout(t._h);
+    t._h = setTimeout(function () { t.className = "toast"; }, 2400);
+  }
+
+  var PERIOD_LABEL = {
+    P1: "第1-2周", P2: "第3-4周", P3: "第5-6周", W7A: "第7周·A", W7B: "第7周·B"
+  };
+  function plabel(p) { return PERIOD_LABEL[p] || p || "—"; }
+
+  /* ---------------------------------------------------------------- 登录态 */
+  function loadState() {
+    return fetch("/api/state").then(function (r) {
+      if (r.status === 401) { location.href = "/login"; return Promise.reject(); }
+      return r.json();
+    }).then(function (j) {
+      if (!j.ok) throw new Error(j.error);
+      S.state = j.data;
+      S.period = S.state.current;
+      paintChrome();
+      paintDash();
+      paintData();
+      paintSuggest([
+        "为什么皮衣退货高？",
+        "主因是怎么变的？",
+        "能省多少钱？",
+        "我现在该改哪里？"
+      ]);
+      welcome();
+      if (S.state.user.caps.indexOf("finance") >= 0) loadFinance();
+    });
+  }
+
+  function paintChrome() {
+    var st = S.state;
+    $("#shopName").textContent = st.store;
+    $("#whoName").textContent = st.user.role_name + " · " + st.user.username;
+    $("#avatar").textContent = st.user.role_name.charAt(0);
+    var r = st.report || {};
+    $("#dataPill").textContent = (r.rows || 0).toLocaleString() + " 单 · " + (r.returns || 0).toLocaleString() + " 退货";
+    $("#ragPill").textContent = "索引 " + (st.rag ? st.rag.docs.toLocaleString() : 0) + " 条差评";
+    $("#stageSub").textContent = "当前周期 " + plabel(st.current) + " · 对比基线 " + plabel(st.baseline);
+    document.querySelector(".rail-btn[data-view='fin']").disabled =
+      st.user.caps.indexOf("finance") < 0;
+
+    var seg = $("#segPeriod");
+    seg.innerHTML = "";
+    st.periods.forEach(function (p) {
+      var b = el("button", p === S.period ? "on" : "", plabel(p));
+      b.type = "button";
+      b.addEventListener("click", function () {
+        S.period = p;
+        $$("#segPeriod button").forEach(function (x) { x.classList.remove("on"); });
+        b.classList.add("on");
+        fetch("/api/period/" + p).then(function (r) { return r.json(); }).then(function (j) {
+          if (!j.ok) return;
+          S.state.kpi = j.data.kpi;
+          S.state.attribution = j.data.attribution;
+          S.state.subtypes = j.data.subtypes;
+          paintDash();
+          $("#stageSub").textContent = "当前周期 " + plabel(p) + " · 对比基线 " + plabel(S.state.baseline);
+          toast("已切到 " + plabel(p) + "，后续提问按这个周期算");
+        });
+      });
+      seg.appendChild(b);
+    });
+  }
+
+  /* ---------------------------------------------------------------- 看板 */
+  function paintDash() {
+    var st = S.state, k = st.kpi, attr = st.attribution || [];
+    var box = $("#p-dash");
+    box.innerHTML = "";
+
+    var c1 = el("div", "dcard");
+    var cmp = k.compare;
+    c1.appendChild(el("h4", null, "<span>退货率</span><span class='delta " +
+      (cmp ? (cmp.delta_pt > 0 ? "up" : "down") : "") + "'>" +
+      (cmp ? (cmp.delta_pt > 0 ? "+" : "") + cmp.delta_pt.toFixed(2) + " pt 对基线" : "") + "</span>"));
+    var bn = el("div", "big-num", k.return_rate.toFixed(1) + "<small>%</small>");
+    c1.appendChild(bn);
+    c1.appendChild(el("div", null,
+      "<div style='font-size:12px;color:var(--muted);margin-top:2px'>" +
+      k.returns.toLocaleString() + " / " + k.orders.toLocaleString() + " 单退货</div>"));
+    box.appendChild(c1);
+
+    var c2 = el("div", "dcard");
+    c2.appendChild(el("h4", null, "<span>预估利润损耗</span><span style='font-family:var(--mono)'>直接成本</span>"));
+    c2.appendChild(el("div", "big-num", "¥" + Math.round(k.loss).toLocaleString()));
+    var cp = k.cost_profile;
+    c2.appendChild(el("div", "kpi3", ""));
+    var grid = el("div", "kpi3");
+    [["退回运费", cp.ship_cost], ["包装耗材", cp.pack_cost],
+     ["二次销售折价", cp.depr_cost], ["客服处理", cp.cs_cost]].forEach(function (p) {
+      var row = el("div", "row");
+      row.appendChild(el("span", null, p[0]));
+      row.appendChild(el("span", null, "¥" + p[1].toFixed(2) + " / 单"));
+      grid.appendChild(row);
+    });
+    c2.appendChild(grid);
+    box.appendChild(c2);
+
+    var c3 = el("div", "dcard");
+    c3.appendChild(el("h4", null, "<span>原因归因</span><span>" + plabel(S.period) + "</span>"));
+    var bars = el("div", "bars");
+    var colors = ["#b4553f", "#7d6390", "#5b7f95", "#c08552", "#6f8f6a", "#8a8f98", "#4f6d7a"];
+    attr.slice(0, 7).forEach(function (a, i) {
+      var row = el("div", "bar-row");
+      row.appendChild(el("div", "nm", esc(a.short)));
+      var tr = el("div", "tr"), fl = el("div", "fl");
+      fl.style.width = "0%";
+      fl.style.background = colors[i % colors.length];
+      tr.appendChild(fl);
+      row.appendChild(tr);
+      row.appendChild(el("div", "pc", a.share.toFixed(1) + "%"));
+      bars.appendChild(row);
+      setTimeout(function () { fl.style.width = Math.min(100, a.share) + "%"; }, 60 + i * 40);
+    });
+    c3.appendChild(bars);
+    box.appendChild(c3);
+
+    if (st.subtypes && st.subtypes.length) {
+      var c4 = el("div", "dcard");
+      c4.appendChild(el("h4", null, "<span>子维度拆分</span><span>前三</span>"));
+      var tb = el("table", "tbl");
+      tb.innerHTML = "<thead><tr><th>主因</th><th>子维度</th><th style='text-align:right'>单数</th></tr></thead>";
+      var tbody = el("tbody");
+      st.subtypes.slice(0, 5).forEach(function (s) {
+        var tr = el("tr");
+        tr.innerHTML = "<td>" + esc(s.name) + "</td><td>" + esc(s.subtype) +
+          "</td><td style='text-align:right'>" + s.count + "</td>";
+        tbody.appendChild(tr);
+      });
+      tb.appendChild(tbody);
+      c4.appendChild(tb);
+      box.appendChild(c4);
+    }
+
+    var c5 = el("div", "dcard");
+    c5.appendChild(el("h4", null, "<span>高退货 SKU</span><span>当前周期</span>"));
+    var t2 = el("table", "tbl");
+    t2.innerHTML = "<thead><tr><th>商品</th><th style='text-align:right'>退货率</th><th style='text-align:right'>退货单</th></tr></thead>";
+    var tb2 = el("tbody");
+    (st.products || []).slice(0, 5).forEach(function (p) {
+      var tr = el("tr");
+      tr.innerHTML = "<td title='" + esc(p.name) + "'>" + esc(p.cat2) +
+        " <span style='color:var(--muted);font-size:11px'>" + esc(p.sku_id) + "</span></td>" +
+        "<td style='text-align:right'>" + p.rate.toFixed(1) + "%</td>" +
+        "<td style='text-align:right'>" + p.returns + "</td>";
+      tb2.appendChild(tr);
+    });
+    t2.appendChild(tb2);
+    c5.appendChild(t2);
+    box.appendChild(c5);
+
+    if (st.ab) {
+      var c6 = el("div", "dcard");
+      c6.appendChild(el("h4", null, "<span>第 7 周 A/B</span><span>实测</span>"));
+      c6.appendChild(el("div", null,
+        "<div style='display:flex;justify-content:space-between;font-size:12.5px;margin-bottom:6px'>" +
+        "<span>原话术 <b>" + st.ab.a.rate.toFixed(2) + "%</b></span>" +
+        "<span>加尺码提示 <b>" + st.ab.b.rate.toFixed(2) + "%</b></span></div>" +
+        "<div style='font-size:11.5px;color:var(--muted)'>该原因退货单 ÷ 该组总订单，" +
+        "下降 " + Math.abs(st.ab.delta_pt).toFixed(2) + " 个点；各 " + st.ab.a.n + " 单</div>"));
+      box.appendChild(c6);
+    }
+  }
+
+  /* ---------------------------------------------------------------- 数据面板 */
+  function paintData() {
+    var r = S.state.report || {};
+    var box = $("#p-data");
+    box.innerHTML = "";
+
+    var d = el("div", "dcard");
+    d.appendChild(el("h4", null, "<span>当前数据集</span><span>可替换</span>"));
+    d.appendChild(el("div", null,
+      "<div style='font-size:13px;font-weight:500;margin-bottom:4px'>" + esc(r.source || "—") + "</div>" +
+      "<div style='font-size:12px;color:var(--muted);line-height:1.9'>" +
+      "记录 " + (r.rows || 0).toLocaleString() + " 条 · 退货 " + (r.returns || 0).toLocaleString() + " 条<br>" +
+      "识别周期 " + (r.periods || []).length + " 个 · 商品 " + (r.products || 0) + " 个<br>" +
+      "低置信样本 " + (r.low_conf || 0) + " 条 · 混因 " + (r.mixed || 0) + " 条</div>"));
+    box.appendChild(d);
+
+    if (r.notes && r.notes.length) {
+      var n = el("div", "dcard");
+      n.appendChild(el("h4", null, "<span>校验提示</span><span>" + r.notes.length + " 条</span>"));
+      var ul = el("div", null, "");
+      r.notes.forEach(function (x) {
+        ul.appendChild(el("div", "note", esc(x)));
+      });
+      n.appendChild(ul);
+      box.appendChild(n);
+    }
+
+    var up = el("div", "dcard");
+    up.appendChild(el("h4", null, "<span>上传自己的导出</span><span>csv / xlsx</span>"));
+    var dz = el("div", "dropzone",
+      "<div class='t'>拖进来，或点这里选文件</div>" +
+      "<div class='s'>列名支持抖店 / 快手小店 / 自建 ERP 的常见写法，中文别名会自动对上</div>");
+    dz.addEventListener("click", function () { $("#fileInput").click(); });
+    ["dragenter", "dragover"].forEach(function (e) {
+      dz.addEventListener(e, function (ev) { ev.preventDefault(); dz.classList.add("over"); });
+    });
+    ["dragleave", "drop"].forEach(function (e) {
+      dz.addEventListener(e, function (ev) { ev.preventDefault(); dz.classList.remove("over"); });
+    });
+    dz.addEventListener("drop", function (ev) {
+      if (ev.dataTransfer.files.length) uploadFile(ev.dataTransfer.files[0]);
+    });
+    up.appendChild(dz);
+
+    var row = el("div", null, "");
+    row.style.cssText = "display:flex;gap:8px;margin-top:10px";
+    var b1 = el("button", "small-btn", "下载示例集");
+    b1.addEventListener("click", function () { window.location.href = "/api/dataset/sample"; });
+    var b2 = el("button", "small-btn", "恢复内置演示集");
+    b2.addEventListener("click", function () {
+      fetch("/api/dataset/reset", { method: "POST" }).then(function (r) { return r.json(); })
+        .then(function (j) {
+          if (!j.ok) return toast(j.error, true);
+          S.state = j.data.state;
+          S.period = S.state.current;
+          paintChrome(); paintDash(); paintData();
+          toast("已恢复内置演示集");
+        });
+    });
+    row.appendChild(b1);
+    row.appendChild(b2);
+    up.appendChild(row);
+    box.appendChild(up);
+
+    if (r.missing_columns) {
+      var m = el("div", "dcard");
+      m.appendChild(el("h4", null, "<span>字段匹配</span><span>" +
+        Object.keys(r.matched_columns || {}).length + " / " +
+        (Object.keys(r.matched_columns || {}).length + r.missing_columns.length) + "</span>"));
+      var list = el("div", null, "");
+      Object.keys(r.matched_columns || {}).slice(0, 8).forEach(function (k) {
+        list.appendChild(el("div", "tool-line",
+          "<code>" + esc(k) + "</code><span>← " + esc(r.matched_columns[k]) + "</span>"));
+      });
+      m.appendChild(list);
+      box.appendChild(m);
+    }
+  }
+
+  /* ---------------------------------------------------------------- 对话 */
+  function welcome() {
+    var st = S.state;
+    var blocks = [
+      { t: "h", v: "今天从哪儿看起" },
+      { t: "p", v: "数据已经跑完归因了。当前周期是 " + plabel(st.current) +
+        "，对比基线 " + plabel(st.baseline) + "。主因在 " + (st.attribution[0] || {}).name +
+        "，占 " + (st.attribution[0] || {}).share + "%。" },
+      { t: "ul", v: [
+        "问「为什么皮衣退货高」，我会定位到具体 SKU，拆主因、给买家原话、给整改动作",
+        "问「主因怎么变的」，我从承运商、场次、类目结构里找出结构性变化，而不是套模板",
+        "问「能省多少钱」，我按成本项拆开算，并给出回本周期",
+        "右侧回执栏可以随时打开：看板、检索证据、数据集、本轮回执都在那儿"
+      ] },
+      { t: "note", v: "没做过对照实验的原因，我不会给预估数字，只会标「待验证」。" }
+    ];
+    var wrap = newTurn();
+    blocks.forEach(function (b, i) { setTimeout(function () { wrap.body.appendChild(renderBlock(b)); }, 80 * i); });
+    wrap.foot.style.display = "none";
+  }
+
+  function newTurn() {
+    var t = el("div", "turn");
+    var body = el("div", "msg-body");
+    var row = el("div", "msg-agent");
+    row.appendChild(el("div", "agent-mark", "诊"));
+    row.appendChild(body);
+    t.appendChild(row);
+    var foot = el("div", "msg-foot");
+    t.appendChild(foot);
+    $("#chat").appendChild(t);
+    scrollBottom();
+    return { root: t, body: body, foot: foot };
+  }
+
+  function scrollBottom() {
+    var c = $("#chat");
+    c.scrollTop = c.scrollHeight;
+  }
+
+  function renderBlock(b) {
+    var d;
+    switch (b.t) {
+      case "h":
+        d = el("div", "blk h", esc(b.v)); break;
+      case "p":
+        d = el("div", "blk p", esc(b.v)); break;
+      case "ul":
+        d = el("ul", "blk ul");
+        b.v.forEach(function (x) { d.appendChild(el("li", null, esc(x))); });
+        break;
+      case "note":
+        d = el("div", "blk note", esc(b.v)); break;
+      case "quote":
+        d = el("div", "blk quote",
+          "<div class='q'>" + esc(b.v.text) + "</div><div class='m'>" + esc(b.v.meta) + "</div>");
+        break;
+      case "kv":
+        d = el("div", "kv-grid");
+        b.v.forEach(function (p) {
+          d.appendChild(el("div", "kv-cell",
+            "<div class='k'>" + esc(p[0]) + "</div><div class='v'>" + esc(p[1]) + "</div>"));
+        });
+        break;
+      case "chips":
+        d = el("div", "chip-row");
+        b.v.forEach(function (c) {
+          var e = el("div", "chip");
+          e.dataset.tone = c.tone || "slate";
+          e.innerHTML = "<span class='k'>" + esc(c.k) + "</span><span class='v'>" + esc(c.v) + "</span>";
+          d.appendChild(e);
+        });
+        break;
+      case "table":
+        d = el("table", "tbl");
+        var th = "<thead><tr>" + b.v.head.map(function (h2) { return "<th>" + esc(h2) + "</th>"; }).join("") + "</tr></thead>";
+        var tb = "<tbody>" + b.v.rows.map(function (r) {
+          return "<tr>" + r.map(function (c) { return "<td>" + esc(c) + "</td>"; }).join("") + "</tr>";
+        }).join("") + "</tbody>";
+        d.innerHTML = th + tb;
+        break;
+      default:
+        d = el("div", "blk p", esc(b.v || ""));
+    }
+    return d;
+  }
+
+  function addUserBubble(text) {
+    var t = el("div", "turn");
+    var w = el("div", "msg-user");
+    var b = el("div", "bubble", esc(text));
+    w.appendChild(b);
+    t.appendChild(w);
+    $("#chat").appendChild(t);
+    scrollBottom();
+  }
+
+  function paintSuggest(list) {
+    var s = $("#suggest");
+    s.innerHTML = "";
+    list.slice(0, 4).forEach(function (q) {
+      var b = el("button", null, esc(q));
+      b.type = "button";
+      b.addEventListener("click", function () { ask(q); });
+      s.appendChild(b);
+    });
+  }
+
+  function ask(q) {
+    if (S.busy) return;
+    q = (q || $("#input").value).trim();
+    if (!q) return;
+    $("#input").value = "";
+    $("#input").style.height = "auto";
+    S.busy = true;
+    $("#sendBtn").disabled = true;
+    addUserBubble(q);
+
+    var wrap = newTurn();
+    var cur = el("span", "cursor");
+    wrap.body.appendChild(cur);
+
+    var first = true;
+    var receipt = null;
+
+    fetch("/api/chat", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ q: q, period: S.period, stream: true })
+    }).then(function (resp) {
+      if (resp.status === 401) { location.href = "/login"; return; }
+      var reader = resp.body.getReader();
+      var dec = new TextDecoder("utf-8");
+      var buf = "";
+      function pump() {
+        return reader.read().then(function (r) {
+          if (r.done) return;
+          buf += dec.decode(r.value, { stream: true });
+          var parts = buf.split("\n\n");
+          buf = parts.pop();
+          parts.forEach(function (chunk) {
+            var line = chunk.trim();
+            if (!line || line.indexOf("data:") !== 0) return;
+            var payload = line.slice(5).trim();
+            if (payload === "[DONE]") return;
+            var j;
+            try { j = JSON.parse(payload); } catch (e) { return; }
+            if (j.type === "meta") {
+              receipt = j.receipt;
+              if (j.suggest) paintSuggest(j.suggest);
+            } else if (j.type === "block") {
+              if (first) { cur.remove(); first = false; }
+              var node = renderBlock(j.block);
+              node.style.animationDelay = "0ms";
+              wrap.body.appendChild(node);
+              scrollBottom();
+            } else if (j.type === "done") {
+              if (first) { cur.remove(); }
+              finishTurn(wrap, receipt);
+            }
+          });
+          return pump();
+        });
+      }
+      return pump();
+    }).catch(function () {
+      if (first) cur.remove();
+      wrap.body.appendChild(renderBlock({ t: "note", v: "连接断了，重试一次看看。" }));
+      finishTurn(wrap, receipt);
+    });
+  }
+
+  function finishTurn(wrap, receipt) {
+    S.busy = false;
+    $("#sendBtn").disabled = false;
+    scrollBottom();
+    if (!receipt) { wrap.foot.style.display = "none"; return; }
+
+    wrap.foot.innerHTML = "";
+    var b = el("button", "rc", "本轮回执 · " + receipt.tools.length + " 次调用");
+    b.type = "button";
+    b.addEventListener("click", function () {
+      openDrawer("rc");
+      paintReceipt(receipt);
+    });
+    wrap.foot.appendChild(b);
+    wrap.foot.appendChild(el("span", null,
+      "口径：" + esc(receipt.scope || "—") + " · " + receipt.latency_ms + " ms"));
+
+    if (receipt.evidence && receipt.evidence.length) paintEvidence(receipt.evidence);
+    paintReceipt(receipt);
+  }
+
+  function paintReceipt(rc) {
+    var box = $("#p-rc");
+    box.innerHTML = "";
+    var d = el("div", "dcard");
+    d.appendChild(el("h4", null, "<span>本轮工具调用</span><span>" + esc(rc.intent) + "</span>"));
+    (rc.tools || []).forEach(function (t) {
+      d.appendChild(el("div", "tool-line",
+        "<code>" + esc(t.name) + "</code><span>" + esc(t.detail || "") +
+        (t.rows != null ? " · " + t.rows + " 行" : "") + "</span>"));
+    });
+    box.appendChild(d);
+
+    var e = el("div", "dcard");
+    e.appendChild(el("h4", null, "<span>数据口径</span><span>" + rc.latency_ms + " ms</span>"));
+    e.appendChild(el("div", null,
+      "<div style='font-size:12.5px;color:var(--ink-2);line-height:1.9'>" + esc(rc.scope || "—") + "</div>"));
+    if (rc.formula && rc.formula.length) {
+      var f = el("div", "formula");
+      f.style.marginTop = "10px";
+      rc.formula.forEach(function (x) { f.appendChild(el("code", null, esc(x))); });
+      e.appendChild(f);
+    }
+    box.appendChild(e);
+
+    if (rc.rag) {
+      var r = el("div", "dcard");
+      r.appendChild(el("h4", null, "<span>检索索引</span><span>混合</span>"));
+      r.appendChild(el("div", null,
+        "<div style='font-size:12px;color:var(--muted);line-height:1.9'>" +
+        "文档 " + rc.rag.docs + " 条 · 词表 " + rc.rag.vocab + " · 平均长度 " + rc.rag.avg_len + "<br>" +
+        esc(rc.rag.sparse) + "<br>" + esc(rc.rag.dense_backend) + " · " + esc(rc.rag.fusion) + "</div>"));
+      r.appendChild(el("div", "note", "BM25 抓精确词，向量抓语义相近；两路按 RRF 融合，避免单路偏科。"));
+      box.appendChild(r);
+    }
+  }
+
+  function paintEvidence(list) {
+    var box = $("#p-ev");
+    box.innerHTML = "";
+    var d = el("div", "dcard");
+    d.appendChild(el("h4", null, "<span>召回原文</span><span>" + list.length + " 条</span>"));
+    list.forEach(function (e) {
+      var it = el("div", "ev-item");
+      it.appendChild(el("div", "tx", esc(e.review)));
+      it.appendChild(el("div", "mt",
+        esc(e.product) + " · " + esc(e.period) + " · " + esc(e.label_name) +
+        "／" + esc(e.subtype) + " · BM25 " + e.channels.bm25 + " · 向量 " + e.channels.dense));
+      d.appendChild(it);
+    });
+    box.appendChild(d);
+  }
+
+  /* ---------------------------------------------------------------- 回执栏 */
+  function openDrawer(tab) {
+    $("#body").classList.remove("drawer-closed");
+    if (tab) tabTo(tab);
+  }
+
+  function tabTo(name) {
+    $$("#tabs button").forEach(function (b) { b.classList.toggle("on", b.dataset.tab === name); });
+    $$(".panel").forEach(function (p) { p.classList.toggle("on", p.id === "p-" + name); });
+  }
+
+  /* ---------------------------------------------------------------- 财务 */
+  function loadFinance() {
+    var q = new URLSearchParams();
+    if (S.period) q.set("period", S.period);
+    if ($("#iOrders").value) q.set("monthly_orders", $("#iOrders").value);
+    if ($("#iAov").value) q.set("aov", $("#iAov").value);
+    if ($("#iOnetime").value) q.set("onetime", $("#iOnetime").value);
+    if ($("#iMonthly").value) q.set("monthly", $("#iMonthly").value);
+    q.set("delta_pt", $("#rDelta").value);
+    return fetch("/api/finance?" + q.toString()).then(function (r) { return r.json(); })
+      .then(function (j) {
+        if (!j.ok) return;
+        paintFinance(j.data);
+      });
+  }
+
+  function paintFinance(f) {
+    var fin = f.finance;
+    $("#lblDelta").textContent = fin.delta_pt.toFixed(1) + " pt → 目标 " + fin.target_rate.toFixed(1) + "%";
+    if (!$("#iOrders").value) $("#iOrders").value = Math.round(fin.monthly_orders);
+    if (!$("#iAov").value) $("#iAov").value = fin.aov;
+    if (!$("#iOnetime").value) $("#iOnetime").value = Math.round(fin.invest_onetime);
+    if (!$("#iMonthly").value) $("#iMonthly").value = Math.round(fin.invest_monthly);
+
+    var g = $("#finResults");
+    g.innerHTML = "";
+    [["月节省", "¥" + Math.round(fin.monthly_saving).toLocaleString(), "减少 " + fin.saved_returns + " 单退货"],
+     ["月净收益", "¥" + Math.round(fin.monthly_net).toLocaleString(), "扣掉月投入"],
+     ["回本周期", fin.payback_months != null ? fin.payback_months + " 月" : "—", "一次性投入回收"],
+     ["净利率提升", fin.net_margin_gain_pt + " pt", "对 GMV 口径"]
+    ].forEach(function (x) {
+      g.appendChild(el("div", "res",
+        "<div class='k'>" + x[0] + "</div><div class='v'>" + x[1] + "</div><div class='s'>" + x[2] + "</div>"));
+    });
+
+    var ct = $("#costTable");
+    ct.innerHTML = "<thead><tr><th>成本项</th><th>单笔均值</th><th>月节省</th></tr></thead>";
+    var b = "<tbody>";
+    [["ship_cost", "退回运费"], ["pack_cost", "包装耗材"], ["depr_cost", "二次销售折价"], ["cs_cost", "客服处理"]]
+      .forEach(function (p) {
+        b += "<tr><td>" + p[1] + "</td><td>¥" + fin.unit_cost[p[0]].toFixed(2) +
+          "</td><td>¥" + Math.round(fin.saving_detail[p[0]]).toLocaleString() + "</td></tr>";
+      });
+    b += "<tr><td><b>合计</b></td><td><b>¥" + fin.unit_cost.total.toFixed(2) +
+      "</b></td><td><b>¥" + Math.round(fin.monthly_saving).toLocaleString() + "</b></td></tr></tbody>";
+    ct.innerHTML += b;
+
+    var st = $("#sensTable");
+    var head = "<thead><tr><th>降幅</th><th>目标退货率</th><th>减少退货</th><th>月节省</th><th>月净收益</th><th>回本</th></tr></thead>";
+    var body = "<tbody>";
+    f.sensitivity.forEach(function (r) {
+      var on = Math.abs(r.delta_pt - fin.delta_pt) < 0.06 ? " class='on'" : "";
+      body += "<tr" + on + "><td>" + r.delta_pt + " pt</td><td>" + r.target_rate.toFixed(1) + "%</td>" +
+        "<td>" + r.saved_returns + " 单</td><td>¥" + Math.round(r.monthly_saving).toLocaleString() +
+        "</td><td>¥" + Math.round(r.monthly_net).toLocaleString() + "</td>" +
+        "<td>" + (r.payback != null ? r.payback + " 月" : "—") + "</td></tr>";
+    });
+    st.innerHTML = head + body + "</tbody>";
+
+    var v = $("#verdict");
+    var cls = f.verdict.level === "强" ? "" : (f.verdict.level === "成立" ? "warn" : "bad");
+    v.className = "verdict " + cls;
+    var html = "<div class='lvl'><i></i>商业价值：" + f.verdict.level +
+      "<span style='font-weight:400;color:var(--muted);font-size:11.5px;margin-left:6px'>通过 " +
+      f.verdict.score + "/4</span></div><div style='font-size:12.5px;color:var(--ink-2)'>" +
+      esc(f.verdict.text) + "</div><ul>";
+    f.verdict.checks.forEach(function (c) {
+      html += "<li>" + esc(c.item) + " → " + (c.pass ? "通过" : "未通过") + "（" + esc(c.detail) + "）</li>";
+    });
+    v.innerHTML = html + "</ul>";
+
+    var fo = $("#formula");
+    fo.innerHTML = "";
+    (fin.formula || []).forEach(function (x) { fo.appendChild(el("code", null, esc(x))); });
+    fo.appendChild(el("div", null,
+      "<div style='margin-top:8px;font-size:11.5px'>不计入：" + (fin.excluded || []).join("；") + "</div>"));
+  }
+
+  /* ---------------------------------------------------------------- 上传 */
+  function uploadFile(file) {
+    if (!file) return;
+    var fd = new FormData();
+    fd.append("file", file);
+    toast("正在解析 " + file.name);
+    fetch("/api/dataset/upload", { method: "POST", body: fd })
+      .then(function (r) { return r.json(); })
+      .then(function (j) {
+        if (!j.ok) return toast(j.error || "上传失败", true);
+        toast("已装载 " + j.data.report.rows + " 条记录");
+        S.state = j.data.state;
+        S.period = S.state.current;
+        paintChrome(); paintDash(); paintData();
+        // 上传后自动播报：这是整个流程里最关键的一次「主动开口」
+        addUserBubble("（已上传 " + file.name + "）");
+        var wrap = newTurn();
+        (j.data.brief.blocks || []).forEach(function (b, i) {
+          setTimeout(function () { wrap.body.appendChild(renderBlock(b)); }, 90 * i);
+        });
+        setTimeout(function () { finishTurn(wrap, j.data.brief.receipt); }, 90 * j.data.brief.blocks.length);
+      })
+      .catch(function () { toast("上传失败", true); });
+  }
+
+  /* ---------------------------------------------------------------- 出图 */
+  function showChart(kind, reason) {
+    var url;
+    if (kind === "finance") url = "/api/chart/finance.png?period=" + S.period;
+    else if (kind === "cost") url = "/api/chart/cost.png?period=" + S.period;
+    else if (kind === "card") url = "/api/chart/card.png?reason=" + (reason || "SIZE");
+    else url = "/api/chart/attribution.png?period=" + S.period + "&kind=bar";
+    $("#modalImg").src = url + "&_=" + Date.now();
+    $("#modalDl").href = url;
+    $("#modalTitle").textContent = {
+      finance: "利润曲线", cost: "成本堆叠", attr: "归因条形图", card: "直播话术卡"
+    }[kind] + "（服务端渲染）";
+    $("#modalCap").textContent = "后端 matplotlib 出图，同一份数据出同一张图，可直接放进整改报告。";
+    $("#modal").classList.add("show");
+  }
+
+  /* ---------------------------------------------------------------- 事件 */
+  function bind() {
+    $("#logoutBtn").addEventListener("click", function () {
+      fetch("/api/logout", { method: "POST" }).then(function () { location.href = "/login"; });
+    });
+
+    $("#drawerBtn").addEventListener("click", function () {
+      $("#body").classList.toggle("drawer-closed");
+    });
+    $("#drawerClose").addEventListener("click", function () {
+      $("#body").classList.add("drawer-closed");
+    });
+    $("#railDrawer").addEventListener("click", function () {
+      openDrawer("dash");
+    });
+
+    $$("#tabs button").forEach(function (b) {
+      b.addEventListener("click", function () { tabTo(b.dataset.tab); });
+    });
+
+    $("#sendBtn").addEventListener("click", function () { ask(); });
+    $("#input").addEventListener("keydown", function (e) {
+      if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); ask(); }
+    });
+    $("#input").addEventListener("input", function () {
+      this.style.height = "auto";
+      this.style.height = Math.min(120, this.scrollHeight) + "px";
+    });
+
+    $("#uploadBtn").addEventListener("click", function () { $("#fileInput").click(); });
+    $("#fileInput").addEventListener("change", function (e) {
+      if (e.target.files.length) uploadFile(e.target.files[0]);
+      e.target.value = "";
+    });
+
+    $$(".rail-btn[data-view]").forEach(function (b) {
+      b.addEventListener("click", function () {
+        if (b.disabled) return;
+        $$(".rail-btn").forEach(function (x) { x.classList.remove("active"); });
+        b.classList.add("active");
+        S.view = b.dataset.view;
+        var isFin = S.view === "fin";
+        $("#chat").hidden = isFin;
+        $("#composer").hidden = isFin;
+        $("#finView").hidden = !isFin;
+        $("#stageTitle").textContent = isFin ? "利润修复测算" : "退货诊断对话";
+        if (isFin) loadFinance();
+      });
+    });
+
+    $("#railShot").addEventListener("click", function () { showChart("attr"); });
+
+    var t = null;
+    ["rDelta", "iOrders", "iAov", "iOnetime", "iMonthly"].forEach(function (id) {
+      document.getElementById(id).addEventListener("input", function () {
+        clearTimeout(t);
+        if (id === "rDelta") {
+          $("#lblDelta").textContent = parseFloat(this.value).toFixed(1) + " pt";
+        }
+        t = setTimeout(loadFinance, 220);
+      });
+    });
+
+    $$("[data-chart]").forEach(function (b) {
+      b.addEventListener("click", function () { showChart(b.dataset.chart); });
+    });
+
+    $("#modalClose").addEventListener("click", function () { $("#modal").classList.remove("show"); });
+    $("#modal").addEventListener("click", function (e) {
+      if (e.target.id === "modal") $("#modal").classList.remove("show");
+    });
+
+    document.addEventListener("keydown", function (e) {
+      if (e.key === "Escape") $("#modal").classList.remove("show");
+    });
+  }
+
+  bind();
+  loadState().catch(function () {});
+})();

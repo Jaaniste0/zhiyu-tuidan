@@ -1,0 +1,168 @@
+// 用 CDP 驱动无头 Edge 给商家端截图，用于本地验收。
+// 用法: node tools/_shot.mjs <scenario> <out.png> [宽] [高]
+// scenario: login | main | chat | fin | drawer
+
+import { spawn } from "node:child_process";
+import fs from "node:fs";
+
+const EDGE = "C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe";
+const PORT = 9344;
+const PROFILE = "C:/Users/bbmm2/AppData/Local/Temp/zy_cdp_" + Date.now();
+const BASE = "http://127.0.0.1:5180";
+
+const scenario = process.argv[2] || "main";
+const OUT = process.argv[3] || "out/shot.png";
+const W = Number(process.argv[4] || 1500);
+const H = Number(process.argv[5] || 940);
+
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+const child = spawn(EDGE, [
+  "--headless=new", "--disable-gpu", "--no-sandbox", "--hide-scrollbars",
+  "--no-proxy-server", "--no-first-run", "--disable-background-networking",
+  "--force-device-scale-factor=1.25",
+  `--remote-debugging-port=${PORT}`, `--user-data-dir=${PROFILE}`,
+  `--window-size=${W},${H}`, "about:blank",
+], { stdio: "ignore" });
+
+async function version() {
+  for (let i = 0; i < 100; i++) {
+    try {
+      const r = await fetch(`http://127.0.0.1:${PORT}/json/version`);
+      if (r.ok) return r.json();
+    } catch {}
+    await sleep(150);
+  }
+  throw new Error("CDP 未就绪");
+}
+
+class CDP {
+  constructor(ws) {
+    this.ws = ws; this.id = 0; this.pending = new Map();
+    ws.onmessage = (e) => {
+      const m = JSON.parse(e.data);
+      if (m.id && this.pending.has(m.id)) {
+        const p = this.pending.get(m.id); this.pending.delete(m.id);
+        m.error ? p.reject(new Error(JSON.stringify(m.error))) : p.resolve(m.result);
+      }
+    };
+  }
+  send(method, params = {}, sessionId) {
+    const id = ++this.id;
+    return new Promise((resolve, reject) => {
+      this.pending.set(id, { resolve, reject });
+      this.ws.send(JSON.stringify({ id, method, params, sessionId }));
+    });
+  }
+}
+
+function connect(url) {
+  return new Promise((resolve, reject) => {
+    const ws = new WebSocket(url);
+    ws.onopen = () => resolve(new CDP(ws));
+    ws.onerror = (e) => reject(e);
+  });
+}
+
+async function main() {
+  const v = await version();
+  const cdp = await connect(v.webSocketDebuggerUrl);
+
+  const { targetId } = await cdp.send("Target.createTarget", { url: "about:blank" });
+  const { sessionId } = await cdp.send("Target.attachToTarget", { targetId, flatten: true });
+  const S = (m, p) => cdp.send(m, p, sessionId);
+
+  await S("Page.enable");
+  await S("Runtime.enable");
+  await S("Emulation.setDeviceMetricsOverride", {
+    width: W, height: H, deviceScaleFactor: 1.25, mobile: false,
+  });
+
+  const go = async (url) => {
+    await S("Page.navigate", { url });
+    await sleep(1100);
+  };
+
+  const ev = async (expr, wait = 500) => {
+    const r = await S("Runtime.evaluate", { expression: expr, awaitPromise: true, returnByValue: true });
+    await sleep(wait);
+    return r.result && r.result.value;
+  };
+
+  if (scenario === "login") {
+    await go(BASE + "/login");
+  } else {
+    await go(BASE + "/login");
+    await ev(`(() => {
+      document.getElementById('username').value='laoban';
+      document.getElementById('password').value='123456';
+      document.getElementById('loginForm').dispatchEvent(new Event('submit',{cancelable:true}));
+      return 1;
+    })()`, 2200);
+  }
+
+  if (scenario === "chat") {
+    await ev(`(() => {
+      const i = document.getElementById('input');
+      i.value = '为什么皮衣退货高？';
+      document.getElementById('sendBtn').click();
+      return 1;
+    })()`, 3200);
+  }
+
+  if (scenario === "fin") {
+    await ev(`document.querySelector(".rail-btn[data-view='fin']").click()`, 1400);
+  }
+
+  if (scenario === "drawer") {
+    await ev(`(() => {
+      const i = document.getElementById('input');
+      i.value = '主因是怎么变的？';
+      document.getElementById('sendBtn').click();
+      return 1;
+    })()`, 3400);
+    await ev(`(() => { const b=document.querySelectorAll('.msg-foot .rc'); if(b.length) b[b.length-1].click(); return 1; })()`, 800);
+  }
+
+  if (scenario === "upload") {
+    await ev(`(async () => {
+      const blob = await fetch('/api/dataset/sample').then(r => r.blob());
+      const fd = new FormData();
+      fd.append('file', new File([blob], 'reviews_demo.csv', {type:'text/csv'}));
+      const r = await fetch('/api/dataset/upload', {method:'POST', body: fd});
+      const j = await r.json();
+      if (!j.ok) return 'ERR ' + j.error;
+      // 直接复用前端上传后的渲染路径
+      return 'OK';
+    })()`, 400);
+    await ev(`(async () => {
+      const blob = await fetch('/api/dataset/sample').then(r => r.blob());
+      const dt = new DataTransfer();
+      dt.items.add(new File([blob], 'reviews_demo.csv', {type:'text/csv'}));
+      const inp = document.getElementById('fileInput');
+      inp.files = dt.files;
+      inp.dispatchEvent(new Event('change', {bubbles:true}));
+      return 1;
+    })()`, 4200);
+  }
+
+  if (scenario === "evtab") {
+    await ev(`(() => {
+      const i = document.getElementById('input');
+      i.value = '看看尺码的差评原文';
+      document.getElementById('sendBtn').click();
+      return 1;
+    })()`, 3200);
+    await ev(`document.querySelector('#tabs button[data-tab="ev"]').click()`, 600);
+  }
+
+  await sleep(700);
+  const shot = await S("Page.captureScreenshot", { format: "png", captureBeyondViewport: false });
+  fs.writeFileSync(OUT, Buffer.from(shot.data, "base64"));
+  console.log("wrote", OUT, fs.statSync(OUT).size);
+  await cdp.send("Target.closeTarget", { targetId });
+  child.kill();
+  process.exit(0);
+}
+
+main().catch((e) => { console.error(e); child.kill(); process.exit(1); });

@@ -1,0 +1,16 @@
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.env
+
+# 本地生成的账号库（首次运行自动创建，含演示口令的加盐哈希）
+data/accounts.json
+
+# 中间产物
+out/*.png
+out/*.csv
+!docs/screenshots/*.png
+
+.DS_Store
+Thumbs.db
