@@ -470,15 +470,17 @@ html:not(.js) .pitch-more { opacity: 1; transform: none; }
   font-weight: 600;
 }
 
+/* 三栏的比例：左右两侧都是「辅助」，宽度要接近；中间是干活的地方，必须最大。
+   原来是 218 / 396，右边快有左边两倍，看着像右侧才是主体。 */
 .body {
   display: grid;
-  grid-template-columns: 218px 1fr 396px;
+  grid-template-columns: 300px 1fr 344px;
   min-height: 0;
   overflow: hidden;
   transition: grid-template-columns .26s cubic-bezier(.4, 0, .2, 1);
 }
 
-.body.drawer-closed { grid-template-columns: 218px 1fr 0px; }
+.body.drawer-closed { grid-template-columns: 300px 1fr 0px; }
 
 .rail {
   border-right: 1px solid var(--line);
@@ -647,27 +649,45 @@ html:not(.js) .pitch-more { opacity: 1; transform: none; }
   padding: 14px 26px 10px;
 }
 
+/* 标题栏里最容易被压坏的是文字：flex 空间不够时标题和副标题会自己折行，
+   「退货诊断对\n话」比把周期按钮收起来难看得多。这里三个都锁 nowrap，
+   空间不够就让周期条横向滚（滚条不显示）。 */
 .stage-head h2 {
   margin: 0;
   font-size: 16px;
   font-weight: 600;
+  white-space: nowrap;
+  flex: none;
 }
 
-.stage-head .sub { font-size: 12.5px; color: var(--muted); }
+.stage-head .sub {
+  font-size: 12.5px;
+  color: var(--muted);
+  white-space: nowrap;
+  flex: none;          /* 「对比基线 第1-2周」这半句不能被省略号吃掉 */
+}
 
 .seg {
   display: inline-flex;
   border: 1px solid var(--line);
   border-radius: 9px;
-  overflow: hidden;
+  overflow-x: auto;
+  overflow-y: hidden;
   background: #fff;
+  flex: 0 1 auto;      /* 空间不够时先缩这里，缩到不能再缩就横向滚 */
+  min-width: 120px;
+  max-width: 100%;
+  scrollbar-width: none;
 }
+.seg::-webkit-scrollbar { display: none; }
 
 .seg button {
   padding: 5px 11px;
   font-size: 12px;
   color: var(--muted);
   border-right: 1px solid var(--line-2);
+  white-space: nowrap;
+  flex: none;
 }
 
 .seg button:last-child { border-right: none; }
@@ -1205,14 +1225,27 @@ html:not(.js) .pitch-more { opacity: 1; transform: none; }
   letter-spacing: .04em;
 }
 
-.tabs { display: flex; gap: 2px; padding: 0 12px; flex: none; }
+/* 六个页签不能被挤成竖排。栏一窄（三栏收紧时）文字就会折行，
+   折出来的「看\n板」比换个位置难看十倍，所以这里锁 nowrap，
+   实在放不下就横向滚——滚条本身不显示，不影响观感。 */
+.tabs {
+  display: flex;
+  gap: 2px;
+  padding: 0 10px;
+  flex: none;
+  overflow-x: auto;
+  scrollbar-width: none;
+}
+.tabs::-webkit-scrollbar { display: none; }
 
 .tabs button {
-  padding: 6px 11px;
+  padding: 6px 9px;
   font-size: 12.5px;
   color: var(--muted);
   border-bottom: 2px solid transparent;
   margin-bottom: -1px;
+  white-space: nowrap;
+  flex: none;
 }
 
 .tabs button.on { color: var(--ink); border-bottom-color: var(--accent); }
@@ -1591,15 +1624,15 @@ input[type="range"]::-webkit-slider-thumb {
 .modal-foot { display: flex; justify-content: flex-end; gap: 9px; margin-top: 14px; }
 
 @media (max-width: 1180px) {
-  .body { grid-template-columns: 190px 1fr 340px; }
-  .body.drawer-closed { grid-template-columns: 190px 1fr 0px; }
+  .body { grid-template-columns: 240px 1fr 300px; }
+  .body.drawer-closed { grid-template-columns: 240px 1fr 0px; }
   .fin-grid { grid-template-columns: 1fr; }
 }
 
 @media (max-width: 980px) {
   .gate { grid-template-columns: 1fr; }
   .gate-pitch { display: none; }
-  .body, .body.drawer-closed { grid-template-columns: 190px 1fr; }
+  .body, .body.drawer-closed { grid-template-columns: 216px 1fr; }
   .drawer { position: fixed; right: 0; top: 56px; bottom: 0; width: 340px; z-index: 40; box-shadow: -12px 0 30px -18px rgba(0,0,0,.3); }
   .body.drawer-closed .drawer { display: none; }
 }
