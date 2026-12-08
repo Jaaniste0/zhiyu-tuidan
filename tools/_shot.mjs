@@ -126,6 +126,17 @@ async function main() {
     console.log("RV after:", after);
   } else if (scenario === "login") {
     await go(BASE + "/login");
+  } else if (scenario === "measure") {
+    await go(BASE + "/login");
+    const r = await ev(`(() => {
+      const q = s => { const e = document.querySelector(s); if (!e) return null;
+        const b = e.getBoundingClientRect();
+        return [Math.round(b.left), Math.round(b.right), Math.round(b.width)]; };
+      return { vw: window.innerWidth, pitch: q('.gate-pitch'), h1: q('.gate-pitch h1'),
+               lede: q('.lede'), grid: q('.pitch-grid'), form: q('.gate-form'),
+               card: q('.login-card') };
+    })()`, 200);
+    console.log("MEASURE", JSON.stringify(r));
   } else if (scenario === "logindemo") {
     await go(BASE + "/login");
     await ev(`document.getElementById('demoToggle').click()`, 600);

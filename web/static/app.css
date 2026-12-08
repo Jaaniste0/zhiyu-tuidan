@@ -199,6 +199,27 @@ html:not(.js) .pitch-more { opacity: 1; transform: none; }
   box-shadow: var(--shadow);
 }
 
+/* 宽屏下把左侧文字块往中间收，右侧卡片同时略靠左。
+   原来的问题是：文字块贴着左边（左边距 60），而标题第二行右边到卡片之间
+   还空着 400 多像素，整块的视觉重心明显偏左。
+   放在 .gate-pitch / .gate-form 定义之后——媒体查询不改优先级，写得比基础
+   规则早就会被同一选择器的后置规则盖掉（第一版就是这么没生效的）。
+   小屏不进来：标题换行宽度只剩几十像素余量，一改就变三行。 */
+@media (min-width: 1300px) {
+  .gate-pitch {
+    /* 上限 104 是量出来的：再大，第二行「算成能改的那一句话。」就放不下。
+       标题第二行宽 ≈ 0.46×视口宽，内容区要有 0.575×视口 − 内边距 − 60 那么宽，
+       算下来 1300 以下余量只剩个位数像素，一改就变三行，所以起点定在这里。 */
+    padding-left: clamp(64px, 5.8vw, 104px);
+  }
+  .gate-form {
+    /* 卡片不再在右栏正中，而是靠左一些，把中间那块空白补掉一点。
+       右侧因此多出的留白是纯背景，没有内容会被挤到。 */
+    justify-content: flex-start;
+    padding-left: clamp(48px, 4vw, 64px);
+  }
+}
+
 .login-card h2 {
   margin: 0 0 4px;
   font-size: 20px;
