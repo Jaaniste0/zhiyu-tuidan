@@ -333,6 +333,9 @@ button { cursor: pointer; border: none; background: none; }
   height: 100%;
   display: grid;
   grid-template-rows: 56px 1fr;
+  /* 页面本体不滚：顶栏、左侧导航、回执栏页签都钉住，
+     滚轮交给 .chat / .fin / .drawer-body 各自处理 */
+  overflow: hidden;
 }
 
 .topbar {
@@ -409,6 +412,7 @@ button { cursor: pointer; border: none; background: none; }
   display: grid;
   grid-template-columns: 76px 1fr 396px;
   min-height: 0;
+  overflow: hidden;
   transition: grid-template-columns .26s cubic-bezier(.4, 0, .2, 1);
 }
 
@@ -422,6 +426,8 @@ button { cursor: pointer; border: none; background: none; }
   gap: 4px;
   padding: 14px 0;
   background: var(--paper-2);
+  min-height: 0;
+  overflow: hidden;
 }
 
 .rail-btn {
@@ -840,6 +846,7 @@ button { cursor: pointer; border: none; background: none; }
   display: flex;
   flex-direction: column;
   min-width: 0;
+  min-height: 0;
   overflow: hidden;
 }
 
@@ -850,6 +857,7 @@ button { cursor: pointer; border: none; background: none; }
   align-items: center;
   gap: 8px;
   padding: 12px 14px 8px;
+  flex: none;
 }
 
 .drawer-head h3 {
@@ -859,7 +867,7 @@ button { cursor: pointer; border: none; background: none; }
   letter-spacing: .04em;
 }
 
-.tabs { display: flex; gap: 2px; padding: 0 12px; }
+.tabs { display: flex; gap: 2px; padding: 0 12px; flex: none; }
 
 .tabs button {
   padding: 6px 11px;
@@ -872,14 +880,48 @@ button { cursor: pointer; border: none; background: none; }
 .tabs button.on { color: var(--ink); border-bottom-color: var(--accent); }
 
 .drawer-body {
-  flex: 1;
+  flex: 1 1 auto;
+  min-height: 0;
   overflow-y: auto;
+  overscroll-behavior: contain;
   padding: 12px 14px 24px;
   border-top: 1px solid var(--line);
+  scrollbar-gutter: stable;
 }
 
 .panel { display: none; }
 .panel.on { display: block; }
+
+/* 三栏各自一条滚动条。默认的 overlay 滚条在 Windows 上会自己隐藏，
+   看不出「这一块是独立滚动的」，所以显式画细条。 */
+.chat, .fin, .drawer-body {
+  scrollbar-width: thin;
+  scrollbar-color: #cdbfa9 transparent;
+}
+
+.chat::-webkit-scrollbar,
+.fin::-webkit-scrollbar,
+.drawer-body::-webkit-scrollbar { width: 11px; }
+
+.chat::-webkit-scrollbar-track,
+.fin::-webkit-scrollbar-track,
+.drawer-body::-webkit-scrollbar-track { background: transparent; }
+
+.chat::-webkit-scrollbar-thumb,
+.fin::-webkit-scrollbar-thumb,
+.drawer-body::-webkit-scrollbar-thumb {
+  background: #d3c4ad;
+  border: 3px solid transparent;
+  border-radius: 999px;
+  background-clip: padding-box;
+}
+
+.chat::-webkit-scrollbar-thumb:hover,
+.fin::-webkit-scrollbar-thumb:hover,
+.drawer-body::-webkit-scrollbar-thumb:hover {
+  background: #b9a88e;
+  background-clip: padding-box;
+}
 
 .dcard {
   background: #fff;

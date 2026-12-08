@@ -18,7 +18,7 @@ const H = Number(process.argv[5] || 940);
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 const child = spawn(EDGE, [
-  "--headless=new", "--disable-gpu", "--no-sandbox", "--hide-scrollbars",
+  "--headless=new", "--disable-gpu", "--no-sandbox",
   "--no-proxy-server", "--no-first-run", "--disable-background-networking",
   "--force-device-scale-factor=1.25",
   `--remote-debugging-port=${PORT}`, `--user-data-dir=${PROFILE}`,
@@ -112,6 +112,37 @@ async function main() {
 
   if (scenario === "fin") {
     await ev(`document.querySelector(".rail-btn[data-view='fin']").click()`, 1400);
+  }
+
+  if (scenario === "probe") {
+    // 量三件事：页面是否还能整体滚、回执栏页签是否钉住、回执栏是否独立滚动
+    await ev(`(() => {
+      const i = document.getElementById('input');
+      i.value = '为什么皮衣退货高？';
+      document.getElementById('sendBtn').click();
+      return 1;
+    })()`, 2600);
+    const before = await ev(`(() => {
+      const d = document.scrollingElement || document.documentElement;
+      const h = document.querySelector('.drawer-head').getBoundingClientRect();
+      const r = document.querySelector('.rail').getBoundingClientRect();
+      return JSON.stringify({ docScroll: d.scrollTop, docOverflow: d.scrollHeight - d.clientHeight,
+                              headTop: Math.round(h.top), railTop: Math.round(r.top) });
+    })()`, 200);
+    await ev(`(() => { const c = document.getElementById('chat'); c.scrollTop = 1e6; return 1; })()`, 300);
+    await ev(`(() => { const b = document.querySelector('.drawer-body'); b.scrollTop = 1e6; return 1; })()`, 300);
+    const after = await ev(`(() => {
+      const d = document.scrollingElement || document.documentElement;
+      const h = document.querySelector('.drawer-head').getBoundingClientRect();
+      const r = document.querySelector('.rail').getBoundingClientRect();
+      const b = document.querySelector('.drawer-body');
+      return JSON.stringify({ docScroll: d.scrollTop, docOverflow: d.scrollHeight - d.clientHeight,
+                              headTop: Math.round(h.top), railTop: Math.round(r.top),
+                              drawerScrolled: Math.round(b.scrollTop),
+                              drawerScrollable: b.scrollHeight > b.clientHeight });
+    })()`, 200);
+    console.error('BEFORE ' + before);
+    console.error('AFTER  ' + after);
   }
 
   if (scenario === "pin") {
