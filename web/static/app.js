@@ -8,9 +8,166 @@
     state: null,
     period: null,
     view: "chat",
-    busy: false,
+    sessions: [],          // 多任务：每项是一条独立对话
+    sid: null,
+    busy: false,           // 兼容旧代码，真正的 busy 已经下沉到每个 session
     turn: 0
   };
+
+  /* ------------------------------------------------------------------ 多任务会话
+     一个任务 = 一条独立的对话。左侧栏列出最近任务，点一下就切回去；
+     每个任务有自己的周期、消息历史和 busy 标记，所以可以同时发几个问题，
+     某一条还在流式接收时，另一条照样能问。
+     消息存在 localStorage，但凭证卡永远不落本地：那玩意儿说过只显示一次。 */
+  var LS_KEY = "zhiyu.sessions.v1";
+
+  function active() {
+    return S.sessions.filter(function (x) { return x.id === S.sid; })[0] || S.sessions[0];
+  }
+  function newId() {
+    return "s" + Date.now().toString(36) + Math.random().toString(36).slice(2, 6);
+  }
+  function relTime(ts) {
+    var d = Date.now() - (ts || Date.now());
+    if (d < 60000) return "刚刚";
+    if (d < 3600000) return Math.floor(d / 60000) + " 分钟前";
+    if (d < 86400000) return Math.floor(d / 3600000) + " 小时前";
+    if (d < 172800000) return "昨天";
+    return Math.floor(d / 86400000) + " 天前";
+  }
+
+  function saveSessions() {
+    try {
+      // 凭证卡单独拿掉：本地存储是明文可读的，不能成为「只显示一次」的例外
+      var out = S.sessions.map(function (sess) {
+        var o = JSON.parse(JSON.stringify(sess));
+        o.turns = (o.turns || []).map(function (t) {
+          t.blocks = (t.blocks || []).map(function (b) {
+            return b.t === "cred"
+              ? { t: "note", v: "凭证已过期：账号密码不写入本地存储。遗忘请到员工页重置密码。" }
+              : b;
+          });
+          return t;
+        });
+        return o;
+      });
+      localStorage.setItem(LS_KEY, JSON.stringify(out.slice(0, 30)));
+    } catch (e) { /* 隐私模式下写不了就算了，不影响本次使用 */ }
+  }
+
+  function loadSessions() {
+    try {
+      var raw = localStorage.getItem(LS_KEY);
+      var arr = raw ? JSON.parse(raw) : [];
+      if (Array.isArray(arr) && arr.length) {
+        S.sessions = arr.filter(function (x) { return x && x.id && x.turns; }).slice(0, 30);
+        S.sessions.forEach(function (x) { x.busy = false; });
+      }
+    } catch (e) { S.sessions = []; }
+    if (!S.sessions.length) {
+      S.sessions = [{ id: newId(), title: "新任务", created: Date.now(),
+                      updated: Date.now(), period: null, turns: [], busy: false }];
+    }
+    S.sid = S.sessions[0].id;
+    S.period = S.sessions[0].period;
+  }
+
+  function paintSessions() {
+    var box = $("#sessList");
+    if (!box) return;
+    box.innerHTML = "";
+    var count = $("#sessCount");
+    if (count) count.textContent = S.sessions.length;
+    S.sessions.forEach(function (sess) {
+      var b = el("button", "sess-item" + (sess.id === S.sid ? " on" : "") +
+                            (sess.busy ? " busy" : ""));
+      b.type = "button";
+      b.innerHTML = "<span class='t'>" + esc(sess.title) + "</span>" +
+                    "<span class='tm'>" + relTime(sess.updated) + "</span>";
+      var x = el("span", "x", "×");
+      x.title = "关闭这个任务";
+      x.addEventListener("click", function (e) {
+        e.stopPropagation();
+        closeSession(sess.id);
+      });
+      b.appendChild(x);
+      b.addEventListener("click", function () { switchSession(sess.id); });
+      box.appendChild(b);
+    });
+  }
+
+  function newSession(quiet) {
+    var sess = { id: newId(), title: "新任务", created: Date.now(), updated: Date.now(),
+                 period: S.state ? S.state.current : null, turns: [], busy: false };
+    S.sessions.unshift(sess);
+    S.sid = sess.id;
+    S.period = sess.period;
+    if (S.state) { paintChrome(); paintDash(); }
+    renderSession();
+    var w = newTurn();
+    var hint = { t: "note", v: "新任务已开始。问一句，或者直接点下面的推荐问题。" };
+    w.rec.blocks.push(hint);
+    w.body.appendChild(renderBlock(hint));
+    w.foot.style.display = "none";
+    paintSessions();
+    saveSessions();
+    $("#sendBtn").disabled = !!active().busy;
+    if (!quiet) toast("已开一个新任务，旧对话还在左边");
+    return sess;
+  }
+
+  function closeSession(id) {
+    if (S.sessions.length <= 1) { toast("至少留一个任务", true); return; }
+    var i = -1;
+    S.sessions.forEach(function (x, k) { if (x.id === id) i = k; });
+    if (i < 0) return;
+    S.sessions.splice(i, 1);
+    if (S.sid === id) S.sid = S.sessions[0].id;
+    S.period = active().period;
+    if (S.state) { paintChrome(); paintDash(); }
+    renderSession();
+    paintSessions();
+    saveSessions();
+    $("#sendBtn").disabled = !!active().busy;
+  }
+
+  function switchSession(id) {
+    var old = active();
+    if (old && old.id === id) return;
+    if (old) old.period = S.period;
+    var to = S.sessions.filter(function (x) { return x.id === id; })[0];
+    if (!to) return;
+    S.sid = id;
+    S.period = to.period || (S.state && S.state.current);
+    if (S.state) { paintChrome(); paintDash(); }
+    renderSession();
+    paintSessions();
+    saveSessions();
+    $("#sendBtn").disabled = !!active().busy;
+  }
+
+  function touchSession(sess, q) {
+    if (!sess) return;
+    sess.updated = Date.now();
+    if (sess.title === "新任务" && q) {
+      sess.title = q.length > 16 ? q.slice(0, 16) + "…" : q;
+    }
+    paintSessions();
+    saveSessions();
+  }
+
+  function renderSession() {
+    var sess = active();
+    if (!sess) return;
+    $("#chat").innerHTML = "";
+    sess.turns.forEach(function (t) {
+      if (t.role === "user") { addUserBubble(t.text, true); return; }
+      var wrap = newTurn(t, true);
+      (t.blocks || []).forEach(function (b) { wrap.body.appendChild(renderBlock(b)); });
+      if (t.receipt) fillFoot(wrap, t.receipt); else wrap.foot.style.display = "none";
+    });
+    scrollBottom();
+  }
 
   var $ = function (s, r) { return (r || document).querySelector(s); };
   var $$ = function (s, r) { return Array.prototype.slice.call((r || document).querySelectorAll(s)); };
@@ -67,17 +224,23 @@
     }).then(function (j) {
       if (!j.ok) throw new Error(j.error);
       S.state = j.data;
-      S.period = S.state.current;
+      loadSessions();
+      if (S.state.periods.indexOf(S.period) < 0) {
+        S.period = S.state.current;
+        active().period = S.period;
+      }
       paintChrome();
       paintDash();
       paintData();
+      paintSessions();
       paintSuggest([
         "为什么皮衣退货高？",
         "主因是怎么变的？",
         "能省多少钱？",
         "我现在该改哪里？"
       ]);
-      welcome();
+      if (active().turns.length) renderSession(); else welcome();
+      $("#sendBtn").disabled = !!active().busy;
       if (S.state.user.caps.indexOf("finance") >= 0) loadFinance();
     });
   }
@@ -319,11 +482,22 @@
       { t: "note", v: "没做过对照实验的原因，我不会给预估数字，只会标「待验证」。" }
     ];
     var wrap = newTurn();
-    blocks.forEach(function (b, i) { setTimeout(function () { wrap.body.appendChild(renderBlock(b)); }, 80 * i); });
+    blocks.forEach(function (b, i) {
+      wrap.rec.blocks.push(b);
+      setTimeout(function () {
+        if (!wrap.root.parentNode) return;  // 用户已经切到别的任务，别往旧 DOM 里塞
+        wrap.body.appendChild(renderBlock(b));
+      }, 80 * i);
+    });
     wrap.foot.style.display = "none";
   }
 
-  function newTurn() {
+  function newTurn(rec, restored) {
+    if (!rec) {
+      rec = { role: "agent", blocks: [], receipt: null };
+      active().turns.push(rec);
+      touchSession(active());
+    }
     var t = el("div", "turn");
     var body = el("div", "msg-body");
     var row = el("div", "msg-agent");
@@ -334,7 +508,7 @@
     t.appendChild(foot);
     $("#chat").appendChild(t);
     scrollBottom();
-    return { root: t, body: body, foot: foot };
+    return { root: t, body: body, foot: foot, rec: rec };
   }
 
   function scrollBottom() {
@@ -396,6 +570,10 @@
           d.appendChild(rowEl);
         });
         break;
+      case "polish":
+        d = renderPolish(b.v); break;
+      case "cred":
+        d = renderCred(b.v.rec, b.v.mode); break;
       default:
         d = el("div", "blk p", esc(b.v || ""));
     }
@@ -426,7 +604,11 @@
     return d;
   }
 
-  function addUserBubble(text) {
+  function addUserBubble(text, restored) {
+    if (!restored) {
+      active().turns.push({ role: "user", text: text });
+      touchSession(active(), text);
+    }
     var t = el("div", "turn");
     var w = el("div", "msg-user");
     var b = el("div", "bubble", esc(text));
@@ -448,21 +630,37 @@
   }
 
   function ask(q) {
-    if (S.busy) return;
+    var sess = active();
+    if (!sess || sess.busy) return;   // busy 是「每个任务」自己的，不挡别的任务
     q = (q || $("#input").value).trim();
     if (!q) return;
     $("#input").value = "";
     $("#input").style.height = "auto";
-    S.busy = true;
+    sess.busy = true;
     $("#sendBtn").disabled = true;
+    paintSessions();
     addUserBubble(q);
 
     var wrap = newTurn();
-    var cur = el("span", "cursor");
-    wrap.body.appendChild(cur);
+    var rec = wrap.rec;
+    var sid = sess.id;
+    var cursor = el("span", "cursor");
+    wrap.body.appendChild(cursor);
 
     var first = true;
     var receipt = null;
+
+    // 块一律先记进任务，再看要不要往当前 DOM 上画。
+    // 这样用户在流式接收途中切走，回来时仍然是一条完整对话。
+    function show(b) {
+      rec.blocks.push(b);
+      if (S.sid === sid) {
+        var node = renderBlock(b);
+        node.style.animationDelay = "0ms";
+        wrap.body.appendChild(node);
+        scrollBottom();
+      }
+    }
 
     fetch("/api/chat", {
       method: "POST",
@@ -488,25 +686,21 @@
             try { j = JSON.parse(payload); } catch (e) { return; }
             if (j.type === "meta") {
               receipt = j.receipt;
-              if (j.suggest) paintSuggest(j.suggest);
+              rec.receipt = receipt;
+              if (j.suggest && S.sid === sid) paintSuggest(j.suggest);
             } else if (j.type === "block") {
-              if (first) { cur.remove(); first = false; }
-              var node = renderBlock(j.block);
-              // 节奏由后端控（块间 40 ms），这里不再二次错峰，否则两段延迟会叠起来
-              node.style.animationDelay = "0ms";
-              wrap.body.appendChild(node);
-              scrollBottom();
+              if (first) { cursor.remove(); first = false; }
+              show(j.block || { t: "p", v: "" });
             } else if (j.type === "polish") {
-              if (first) { cur.remove(); first = false; }
+              if (first) { cursor.remove(); first = false; }
               if (receipt) receipt.llm = j;
-              wrap.body.appendChild(renderPolish(j));
-              scrollBottom();
+              show({ t: "polish", v: j });
             } else if (j.type === "error") {
-              if (first) { cur.remove(); first = false; }
-              wrap.body.appendChild(renderBlock({ t: "note", v: j.message || "出错了，重试一次。" }));
+              if (first) { cursor.remove(); first = false; }
+              show({ t: "note", v: j.message || "出错了，重试一次。" });
             } else if (j.type === "done") {
-              if (first) { cur.remove(); }
-              finishTurn(wrap, receipt);
+              if (first) { cursor.remove(); }
+              finishTurn(wrap, receipt, sid);
             }
           });
           return pump();
@@ -514,20 +708,33 @@
       }
       return pump();
     }).catch(function () {
-      if (first) cur.remove();
-      wrap.body.appendChild(renderBlock({ t: "note", v: "连接断了，重试一次看看。" }));
-      finishTurn(wrap, receipt);
+      if (first) cursor.remove();
+      show({ t: "note", v: "连接断了，重试一次看看。" });
+      finishTurn(wrap, receipt, sid);
     });
   }
 
-  function finishTurn(wrap, receipt) {
-    S.busy = false;
-    $("#sendBtn").disabled = false;
+  function finishTurn(wrap, receipt, sid) {
+    var sess = S.sessions.filter(function (x) { return x.id === sid; })[0] || active();
+    sess.busy = false;
+    sess.updated = Date.now();
+    if (wrap.rec) wrap.rec.receipt = receipt;
+    paintSessions();
+    saveSessions();
+    // 就算这条任务在后台收完，也要按「当前任务」的忙状态刷新发送键
+    $("#sendBtn").disabled = !!active().busy;
+    if (S.sid !== sid) return;   // 这条任务在后台，别去动别人正在看的画面
     scrollBottom();
     if (!receipt) { wrap.foot.style.display = "none"; return; }
+    fillFoot(wrap, receipt);
 
+    if (receipt.evidence && receipt.evidence.length) paintEvidence(receipt.evidence);
+    paintReceipt(receipt);
+  }
+
+  function fillFoot(wrap, receipt) {
     wrap.foot.innerHTML = "";
-    var b = el("button", "rc", "本轮回执 · " + receipt.tools.length + " 次调用");
+    var b = el("button", "rc", "本轮回执 · " + (receipt.tools || []).length + " 次调用");
     b.type = "button";
     b.addEventListener("click", function () {
       openDrawer("rc");
@@ -536,9 +743,6 @@
     wrap.foot.appendChild(b);
     wrap.foot.appendChild(el("span", null,
       "口径：" + esc(receipt.scope || "—") + " · " + receipt.latency_ms + " ms"));
-
-    if (receipt.evidence && receipt.evidence.length) paintEvidence(receipt.evidence);
-    paintReceipt(receipt);
   }
 
   var INTENT_CN = {
@@ -680,8 +884,7 @@
 
   // 账号密码只在生成那一刻出现一次，所以要在对话里留一条能被截图、能被转发的记录。
   // 卡片与普通回答分开长相——这是凭证，不是诊断结论。
-  function sayCred(rec, mode) {
-    var t = newTurn();
+  function renderCred(rec, mode) {
     var d = el("div", "blk cred");
     var title = mode === "reset" ? "密码已重置" : "账号已开通";
     var tag = mode === "reset" ? "旧密码即刻失效" : "仅此一次显示";
@@ -695,9 +898,19 @@
     d.appendChild(el("div", "gk",
       "已写入数据库 data/staff.db。库里只存 pbkdf2 加盐哈希，这条明文请现在转给本人，" +
       "关掉之后谁也查不回来，忘了就在员工页重置。"));
-    t.body.appendChild(d);
+    return d;
+  }
+
+  function sayCred(rec, mode) {
+    // 存成普通 block，切任务回来还能看见；但 saveSessions() 会把它替换掉，
+    // 所以刷新之后看到的是「凭证已过期」，不会变成一处明文副本。
+    var b = { t: "cred", v: { rec: rec, mode: mode } };
+    var t = newTurn();
+    t.rec.blocks.push(b);
+    t.body.appendChild(renderCred(rec, mode));
     t.foot.style.display = "none";
     scrollBottom();
+    saveSessions();
   }
 
   function addStaff() {
@@ -958,6 +1171,10 @@
       b.addEventListener("click", function () { tabTo(b.dataset.tab); });
     });
 
+    // 两处「新建」入口：左侧是任务，右上角是当前对话，行为一致
+    $("#newTaskBtn").addEventListener("click", function () { newSession(); });
+    $("#newChatBtn").addEventListener("click", function () { newSession(); });
+
     var stAdd = $("#stAdd");
     if (stAdd) stAdd.addEventListener("click", addStaff);
 
@@ -1019,5 +1236,5 @@
   }
 
   bind();
-  loadState().catch(function () {});
+  loadState().catch(function (e) { console.error("loadState failed:", e); });
 })();

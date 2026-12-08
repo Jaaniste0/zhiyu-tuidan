@@ -5,38 +5,39 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>智愈退单 · 直播退货诊断 Agent</title>
 <link rel="stylesheet" href="{{ url_for('static', filename='app.css') }}">
+<script>document.documentElement.classList.add("js");</script>
 </head>
 <body>
 
 <div class="gate">
 
   <section class="gate-pitch">
-    <div class="brand"><strong>智愈退单</strong><span>Zhiyu Tuidan</span></div>
+    <div class="brand rv"><strong>智愈退单</strong><span>Zhiyu Tuidan</span></div>
 
-    <h1>把每一笔退货，<br>算成<em>能改的那一句话</em>。</h1>
+    <h1 class="rv">把每一笔退货，<br>算成<em>能改的那一句话</em>。</h1>
 
-    <p class="lede">
+    <p class="lede rv">
       海宁中小商户的直播间里，退货不是概率问题，是信息问题。
       哪一类原因在涨、涨在哪个 SKU、买家原话怎么说、改哪句口播能压下去多少——
       这些都能从你已经导出的那张订单评价表里算出来。
     </p>
 
     <div class="pitch-points">
-      <div class="pitch-point"><i></i><div>
+      <div class="pitch-point rv"><i></i><div>
         <b>归因到 9 类细原因 + 子维度</b>
         <span>平台只给「七天无理由 / 描述不符」，颗粒度不够指导动作。规则引擎把差评原文归到可执行的层级。</span>
       </div></div>
-      <div class="pitch-point"><i></i><div>
+      <div class="pitch-point rv"><i></i><div>
         <b>结论可回溯，不给编造的数字</b>
         <span>每个百分比都能追到查询、公式与买家原话；没做过对照实验的原因，就标「待验证」，不硬凑效果。</span>
       </div></div>
-      <div class="pitch-point"><i></i><div>
+      <div class="pitch-point rv"><i></i><div>
         <b>财务闭环：省下的钱算到成本项</b>
         <span>退货率降 1 个点，退回运费、包装耗材、二次销售折价、客服工时各减多少，多久回本。</span>
       </div></div>
     </div>
 
-    <div class="pitch-foot">Flask · pandas · 规则归因 · BM25 + 向量混合检索 · 第十七届三创赛跨境电商实战赛</div>
+    <div class="pitch-foot rv">Flask · pandas · 规则归因 · BM25 + 向量混合检索 · 第十七届三创赛跨境电商实战赛</div>
   </section>
 
   <section class="gate-form">
@@ -100,6 +101,28 @@
     </div>
   </section>
 </div>
+
+<script>
+/* 滚动渐显：进入视口才浮现，同一批进入的按顺序错峰 70ms。
+   阈值取 0.25 并让视口底部内缩 10%，这样靠近首屏底部的元素要真的滚一点才出现。 */
+(function () {
+  var items = [].slice.call(document.querySelectorAll(".rv"));
+  function showAll() {
+    items.forEach(function (el) { el.classList.add("in"); });
+  }
+  if (!("IntersectionObserver" in window)) { showAll(); return; }
+  var io = new IntersectionObserver(function (entries) {
+    var n = 0;
+    entries.forEach(function (e) {
+      if (!e.isIntersecting) return;
+      e.target.style.transitionDelay = (n++ * 70) + "ms";
+      e.target.classList.add("in");
+      io.unobserve(e.target);
+    });
+  }, { threshold: 0.25, rootMargin: "0px 0px -10% 0px" });
+  items.forEach(function (el) { io.observe(el); });
+})();
+</script>
 
 <script>
 (function () {

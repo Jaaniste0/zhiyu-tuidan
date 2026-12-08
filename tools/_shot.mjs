@@ -41,6 +41,13 @@ class CDP {
     this.ws = ws; this.id = 0; this.pending = new Map();
     ws.onmessage = (e) => {
       const m = JSON.parse(e.data);
+      if (m.method === "Runtime.exceptionThrown") {
+        const d = m.params.exceptionDetails;
+        console.error("PAGE ERROR:", (d.exception && d.exception.description) || d.text);
+      }
+      if (m.method === "Runtime.consoleAPICalled" && m.params.type === "error") {
+        console.error("PAGE CONSOLE:", m.params.args.map(a => a.value || a.description).join(" "));
+      }
       if (m.id && this.pending.has(m.id)) {
         const p = this.pending.get(m.id); this.pending.delete(m.id);
         m.error ? p.reject(new Error(JSON.stringify(m.error))) : p.resolve(m.result);
@@ -89,7 +96,15 @@ async function main() {
     return r.result && r.result.value;
   };
 
-  if (scenario === "login") {
+  if (scenario === "rvcheck") {
+    await go(BASE + "/login");
+    const before = await ev(`getComputedStyle(document.querySelector('.pitch-foot')).opacity`, 200);
+    const canScroll = await ev(`document.documentElement.scrollHeight > window.innerHeight`, 200);
+    console.log("RV before:", before, " canScroll:", canScroll);
+    await ev(`window.scrollTo(0, document.documentElement.scrollHeight)`, 1100);
+    const after = await ev(`getComputedStyle(document.querySelector('.pitch-foot')).opacity`, 200);
+    console.log("RV after:", after);
+  } else if (scenario === "login") {
     await go(BASE + "/login");
   } else if (scenario === "logindemo") {
     await go(BASE + "/login");
@@ -120,6 +135,55 @@ async function main() {
       document.getElementById('sendBtn').click();
       return 1;
     })()`, 4600);
+  }
+
+  if (scenario === "concurrent") {
+    await ev(`(() => {
+      document.getElementById('input').value = '为什么皮衣退货高？';
+      document.getElementById('sendBtn').click(); return 1;
+    })()`, 150);                       // 故意不等它回来
+    await ev(`document.getElementById('newChatBtn').click()`, 150);
+    await ev(`(() => {
+      document.getElementById('input').value = '能省多少钱？';
+      document.getElementById('sendBtn').click(); return 1;
+    })()`, 3000);
+    const n2 = await ev(`document.querySelectorAll('#chat .turn').length`, 100);
+    await ev(`document.querySelectorAll('#sessList .sess-item')[1].click()`, 500);
+    const n1 = await ev(`document.querySelectorAll('#chat .turn').length`, 100);
+    console.log("CONCURRENT turns: task2=", n2, " task1=", n1);
+  }
+
+  if (scenario === "reload") {
+    await ev(`(() => {
+      const i = document.getElementById('input');
+      i.value = '主因是怎么变的？';
+      document.getElementById('sendBtn').click();
+      return 1;
+    })()`, 2600);
+    await ev(`location.reload()`, 2600);
+  }
+
+  if (scenario === "multi" || scenario === "multiback") {
+    await ev(`(() => {
+      const i = document.getElementById('input');
+      i.value = '为什么皮衣退货高？';
+      document.getElementById('sendBtn').click();
+      return 1;
+    })()`, 2600);
+    await ev(`document.getElementById('newChatBtn').click()`, 500);
+    await ev(`(() => {
+      const i = document.getElementById('input');
+      i.value = '能省多少钱？';
+      document.getElementById('sendBtn').click();
+      return 1;
+    })()`, 2600);
+    if (scenario === "multiback") {
+      await ev(`(() => {
+        const b = document.querySelectorAll('#sessList .sess-item');
+        if (b.length > 1) b[1].click();
+        return 1;
+      })()`, 700);
+    }
   }
 
   if (scenario === "staff" || scenario === "staffadd") {

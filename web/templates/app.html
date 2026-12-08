@@ -29,23 +29,33 @@
   <div class="body" id="body">
 
     <nav class="rail">
-      <button class="rail-btn active" data-view="chat" type="button">
-        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor"><path d="M21 12a8 8 0 0 1-8 8H7l-4 3v-7a8 8 0 0 1 8-8h2a8 8 0 0 1 8 8z"/></svg>
-        诊断
+      <button class="new-task" id="newTaskBtn" type="button" title="开一个新任务">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor"><circle cx="12" cy="12" r="9"/><path d="M12 8v8M8 12h8"/></svg>
+        <span>新建任务</span>
       </button>
-      <button class="rail-btn" data-view="fin" type="button">
-        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor"><path d="M3 20h18"/><path d="M6 20V9M11 20V4M16 20v-7M21 20v-4"/></svg>
-        利润
-      </button>
-      <button class="rail-btn" id="railDrawer" type="button">
-        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor"><path d="M4 6h16M4 12h16M4 18h10"/></svg>
-        回执
-      </button>
+
+      <div class="sess-head"><span>最近</span><span id="sessCount">0</span></div>
+      <div class="sess-list" id="sessList"></div>
+
       <div class="rail-spacer"></div>
-      <button class="rail-btn" id="railShot" type="button" title="服务端生成归因图">
-        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor"><rect x="3" y="4" width="18" height="16" rx="2"/><circle cx="9" cy="10" r="2"/><path d="m3 18 5-5 4 4 3-3 6 6"/></svg>
-        出图
-      </button>
+      <div class="rail-nav">
+        <button class="rail-btn active" data-view="chat" type="button">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor"><path d="M21 12a8 8 0 0 1-8 8H7l-4 3v-7a8 8 0 0 1 8-8h2a8 8 0 0 1 8 8z"/></svg>
+          诊断
+        </button>
+        <button class="rail-btn" data-view="fin" type="button">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor"><path d="M3 20h18"/><path d="M6 20V9M11 20V4M16 20v-7M21 20v-4"/></svg>
+          利润
+        </button>
+        <button class="rail-btn" id="railDrawer" type="button">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor"><path d="M4 6h16M4 12h16M4 18h10"/></svg>
+          回执
+        </button>
+        <button class="rail-btn" id="railShot" type="button" title="服务端生成归因图">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor"><rect x="3" y="4" width="18" height="16" rx="2"/><circle cx="9" cy="10" r="2"/><path d="m3 18 5-5 4 4 3-3 6 6"/></svg>
+          出图
+        </button>
+      </div>
     </nav>
 
     <main class="stage">
@@ -54,6 +64,10 @@
         <span class="sub" id="stageSub">—</span>
         <div class="spacer" style="flex:1"></div>
         <div class="seg" id="segPeriod"></div>
+        <button class="new-chat" id="newChatBtn" type="button" title="开启一个新对话">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor"><path d="M12 5v14M5 12h14"/></svg>
+          新对话
+        </button>
       </div>
 
       <div class="chat" id="chat"></div>
