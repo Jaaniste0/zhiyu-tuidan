@@ -4,12 +4,18 @@
 一个进程同时提供：登录鉴权、诊断看板数据、Agent 对话（SSE 流式）、
 数据集上传与重算、利润修复测算、服务端出图。
 
+接口层用 flask-restful 组织
+    每条路由是一个 Resource，返回体统一为 {"ok": bool, "data": ..., "error": ...}，
+    HTTP 状态码表达结果类别（200/400/401/403/404/500），不再靠 body 里的字段猜。
+    SSE 那条是唯一例外：流式响应必须返回原始 Response，交给 flask-restful 时
+    它检测到 ResponseBase 会原样透传，不会被 JSON 序列化。
+
 刻意保留的取舍
     1. 鉴权在后端做。前端隐藏按钮不算权限，每个接口都会用 session 里的角色再判一次。
     2. 数据集是全进程共享的（一家店的演示实例），上传后所有人看到的都是新数据；
        /api/dataset/reset 可以退回内置演示集。
-    3. 不用 flask-restful：路由就十来个，统一返回体一个函数就够，
-       @app.route + jsonify 比引入一层抽象更省事。
+    3. 看板与出图结果按「数据集版本号」缓存。数据不变时反复刷新不重算，
+       上传新表后版本号自增，旧缓存整体失效。
 """
 
 from __future__ import annotations
@@ -23,8 +29,9 @@ import threading
 import time
 from datetime import datetime
 
-from flask import (Flask, Response, jsonify, redirect, render_template, request,
-                   send_file, session, stream_with_context, url_for)
+from flask import (Flask, Response, redirect, render_template, request, send_file,
+                   session, stream_with_context, url_for)
+from flask_restful import Api, Resource
 
 from core import agent as agent_mod
 from core import charts, data_loader, metrics, rag
@@ -36,6 +43,11 @@ ACCOUNTS = os.path.join(DATA, "accounts.json")
 app = Flask(__name__, static_folder="web/static", template_folder="web/templates")
 app.secret_key = os.environ.get("SECRET_KEY") or "zhiyu-tuidan-dev-key-2026"
 app.config["MAX_CONTENT_LENGTH"] = 32 * 1024 * 1024
+# 中文不转义、去掉多余空格：同样的数据，响应体小一截，抓包看也清楚
+app.config["RESTFUL_JSON"] = {"ensure_ascii": False, "separators": (",", ":")}
+
+api = Api(app)
+
 
 # --------------------------------------------------------------------- 角色
 ROLES = {
@@ -95,30 +107,67 @@ class State:
         self.report = {}
         self.loaded_at = None
         self.source = ""
+        self.gen = 0               # 数据集版本号，换表即自增
+        self._memo = {}
+        self.load_ms = {}
 
     def load(self, source=None, filename="reviews_demo.csv"):
         with self.lock:
+            t0 = time.time()
             ds = data_loader.build_dataset(source, filename)
-            t = time.time()
+            t1 = time.time()
             retr = rag.build(ds["df"])
+            t2 = time.time()
             ag = agent_mod.StoreAgent(ds["df"], retr)
             ag.report = ds["report"]
             ag.recent_confusion = ds["report"]["low_conf"]
+
             self.df = ds["df"]
             self.retriever = retr
             self.agent = ag
             self.report = ds["report"]
-            self.report["index_ms"] = int((time.time() - t) * 1000)
+            self.report["index_ms"] = int((t2 - t1) * 1000)
+            self.report["load_ms"] = int((t1 - t0) * 1000)
             self.loaded_at = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
             self.source = ds["source_label"]
+            self.load_ms = {"parse": int((t1 - t0) * 1000), "index": int((t2 - t1) * 1000)}
+            self.gen += 1
+            self._memo.clear()
+            # 出图依赖的 matplotlib 与稠密索引都是「迟早要用」的重活，
+            # 放在后台线程里提前做完，主线程继续接请求。
+            threading.Thread(target=_warm_charts, name="warm-charts", daemon=True).start()
             return ds["report"]
 
     def ensure(self):
         if self.df is None:
             self.load()
 
+    # 按版本号缓存：同一份数据只算一次
+    def memo(self, key, fn):
+        k = (self.gen, key)
+        hit = self._memo.get(k, _MISS)
+        if hit is not _MISS:
+            return hit
+        val = fn()
+        self._memo[k] = val
+        return val
 
+
+_MISS = object()
 STATE = State()
+
+
+# --------------------------------------------------------------------- 返回体
+def ok(data=None, **kw):
+    body = {"ok": True}
+    if data is not None:
+        body["data"] = data
+    body.update(kw)
+    return body, 200
+
+
+def err(msg, code=400):
+    return {"ok": False, "error": msg}, code
 
 
 def _user():
@@ -132,18 +181,6 @@ def _user():
             "store": u.get("store", ""), "caps": role["caps"], "desc": role["desc"]}
 
 
-def ok(data=None, **kw):
-    body = {"ok": True}
-    if data is not None:
-        body["data"] = data
-    body.update(kw)
-    return jsonify(body)
-
-
-def err(msg, code=400):
-    return jsonify({"ok": False, "error": msg}), code
-
-
 def need(*caps):
     """接口级权限判定。任一 cap 不满足即 403。"""
     u = _user()
@@ -153,6 +190,24 @@ def need(*caps):
         if c not in u["caps"]:
             return err(f"当前身份（{u['role_name']}）没有该操作权限", 403)
     return None
+
+
+_warm_lock = threading.Lock()
+_warm_done = False
+
+
+def _warm_charts():
+    """matplotlib 冷导入 1.3 s 左右（含中文字体扫描）。服务起来就预热，
+    别等用户点开看板那一刻才付这笔钱。"""
+    global _warm_done
+    with _warm_lock:
+        if _warm_done:
+            return
+        _warm_done = True
+    try:
+        charts._pyplot()
+    except Exception:  # noqa: BLE001
+        pass
 
 
 # --------------------------------------------------------------------- 页面
@@ -169,80 +224,88 @@ def login():
 
 
 # --------------------------------------------------------------------- 鉴权
-@app.route("/api/login", methods=["POST"])
-def api_login():
-    body = request.get_json(silent=True) or {}
-    username = (body.get("username") or "").strip()
-    password = body.get("password") or ""
-    role_want = body.get("role")
-    db = load_accounts()
-    rec = db.get(username)
-    if not rec:
-        return err("账号不存在")
-    if _hash(password, rec["salt"]) != rec["pw"]:
-        return err("密码不正确")
-    if role_want and role_want != rec["role"]:
-        return err(f"该账号的身份是「{ROLES[rec['role']]['name']}」，与所选身份不一致")
-    session["user"] = {"username": username, "role": rec["role"], "store": rec["store"]}
-    return ok({"role": rec["role"], "role_name": ROLES[rec["role"]]["name"]})
+class LoginResource(Resource):
+    def post(self):
+        body = request.get_json(silent=True) or {}
+        username = (body.get("username") or "").strip()
+        password = body.get("password") or ""
+        role_want = body.get("role")
+        db = load_accounts()
+        rec = db.get(username)
+        if not rec:
+            return err("账号不存在", 400)
+        if _hash(password, rec["salt"]) != rec["pw"]:
+            return err("密码不正确", 400)
+        if role_want and role_want != rec["role"]:
+            return err(f"该账号的身份是「{ROLES[rec['role']]['name']}」，与所选身份不一致", 400)
+        session["user"] = {"username": username, "role": rec["role"], "store": rec["store"]}
+        return ok({"role": rec["role"], "role_name": ROLES[rec["role"]]["name"]})
 
 
-@app.route("/api/logout", methods=["POST"])
-def api_logout():
-    session.clear()
-    return ok()
+class LogoutResource(Resource):
+    def post(self):
+        session.clear()
+        return ok()
 
 
-@app.route("/api/me")
-def api_me():
-    u = _user()
-    return ok(u) if u else err("未登录", 401)
+class MeResource(Resource):
+    def get(self):
+        u = _user()
+        return ok(u) if u else err("未登录", 401)
 
 
 # --------------------------------------------------------------------- 状态
-def _state_payload():
+def _state_core() -> dict:
+    """与请求者无关的计算部分：进缓存，同一份数据只算一次。"""
+    def build():
+        ag = STATE.agent
+        per = ag.current
+        return {
+            "periods": ag.periods,
+            "current": per,
+            "baseline": ag.baseline,
+            "kpi": metrics.kpi(STATE.df, per, compare_to=ag.baseline),
+            "attribution": metrics.attribution(STATE.df, per),
+            "subtypes": metrics.subtype_split(STATE.df, per),
+            "products": ag._sku_rows(),
+            "ab": ag.ab,
+            "report": STATE.report,
+            "rag": STATE.retriever.info(),
+            "compare": metrics.compare_periods(STATE.df, ag.baseline, per),
+            "loaded_at": STATE.loaded_at,
+        }
+
+    return STATE.memo(("state-core",), build)
+
+
+def _state_payload() -> dict:
     STATE.ensure()
-    ag = STATE.agent
-    per = ag.current
-    attr = metrics.attribution(STATE.df, per)
-    return {
-        "user": _user(),
-        "store": (session.get("user") or {}).get("store") or ag.store,
-        "periods": ag.periods,
-        "current": per,
-        "baseline": ag.baseline,
-        "kpi": metrics.kpi(STATE.df, per, compare_to=ag.baseline),
-        "attribution": attr,
-        "subtypes": metrics.subtype_split(STATE.df, per),
-        "products": ag._sku_rows(),
-        "ab": ag.ab,
-        "report": STATE.report,
-        "rag": STATE.retriever.info(),
-        "compare": metrics.compare_periods(STATE.df, ag.baseline, per),
-        "loaded_at": STATE.loaded_at,
-    }
+    body = dict(_state_core())
+    body["user"] = _user()
+    body["store"] = (session.get("user") or {}).get("store") or STATE.agent.store
+    return body
 
 
-@app.route("/api/state")
-def api_state():
-    if not _user():
-        return err("未登录", 401)
-    return ok(_state_payload())
+class StateResource(Resource):
+    def get(self):
+        if not _user():
+            return err("未登录", 401)
+        return ok(_state_payload())
 
 
-@app.route("/api/period/<name>")
-def api_period(name):
-    if not _user():
-        return err("未登录", 401)
-    STATE.ensure()
-    if name not in STATE.agent.periods:
-        return err("周期不存在")
-    return ok({
-        "period": name,
-        "kpi": metrics.kpi(STATE.df, name),
-        "attribution": metrics.attribution(STATE.df, name),
-        "subtypes": metrics.subtype_split(STATE.df, name),
-    })
+class PeriodResource(Resource):
+    def get(self, name):
+        if not _user():
+            return err("未登录", 401)
+        STATE.ensure()
+        if name not in STATE.agent.periods:
+            return err("周期不存在", 404)
+        return ok(STATE.memo(("period", name), lambda: {
+            "period": name,
+            "kpi": metrics.kpi(STATE.df, name),
+            "attribution": metrics.attribution(STATE.df, name),
+            "subtypes": metrics.subtype_split(STATE.df, name),
+        }))
 
 
 # --------------------------------------------------------------------- 对话
@@ -250,232 +313,360 @@ def _sse(payload) -> str:
     return "data: " + json.dumps(payload, ensure_ascii=False) + "\n\n"
 
 
-@app.route("/api/chat", methods=["POST"])
-def api_chat():
-    if not _user():
-        return err("未登录", 401)
-    STATE.ensure()
-    body = request.get_json(silent=True) or {}
-    q = (body.get("q") or "").strip()
-    if not q:
-        return err("问题不能为空")
-    period = body.get("period")
-    if period and period not in STATE.agent.periods:
-        period = None
+class ChatResource(Resource):
+    """
+    SSE 流式回答。
 
-    res = STATE.agent.ask(q, period=period)
+    先吐一个 start 事件再算答案，是因为浏览器拿到第一个字节才认为响应开始，
+    这样 TTFB 只有一次 TCP 往返，而不是「等规则引擎算完再建连」。
+    过去每个块之间还 sleep 20-50 ms 假装打字，纯属自伤，已去掉；
+    逐块到达的观感改由前端做动画错峰，不再占用网络时间。
+    """
 
-    if body.get("stream") is False:
-        return ok(res)
+    def post(self):
+        guard = need("chat")
+        if guard:
+            return guard
+        STATE.ensure()
+        body = request.get_json(silent=True) or {}
+        q = (body.get("q") or "").strip()
+        if not q:
+            return err("问题不能为空", 400)
+        period = body.get("period")
+        if period and period not in STATE.agent.periods:
+            period = None
 
-    def gen():
-        yield _sse({"type": "meta", "intent": res["intent"], "receipt": res["receipt"],
-                    "suggest": res["suggest"]})
-        for i, b in enumerate(res["blocks"]):
-            # 逐块推送，前端按到达顺序渲染，长回答不会一次性糊上来
-            yield _sse({"type": "block", "index": i, "block": b})
-            time.sleep(0.05 if b["t"] in ("p", "note") else 0.02)
-        yield _sse({"type": "done"})
-        yield "data: [DONE]\n\n"
+        if body.get("stream") is False:
+            return ok(STATE.agent.ask(q, period=period))
 
-    resp = Response(stream_with_context(gen()), mimetype="text/event-stream")
-    resp.headers["Cache-Control"] = "no-cache"
-    resp.headers["X-Accel-Buffering"] = "no"
-    return resp
+        def gen():
+            yield _sse({"type": "start", "ts": int(time.time() * 1000)})
+            try:
+                res = STATE.agent.ask(q, period=period)
+            except Exception as e:  # noqa: BLE001
+                yield _sse({"type": "error", "message": f"处理失败：{e}"})
+                yield _sse({"type": "done"})
+                yield "data: [DONE]\n\n"
+                return
+            yield _sse({"type": "meta", "intent": res["intent"],
+                        "receipt": res["receipt"], "suggest": res["suggest"]})
+            for i, b in enumerate(res["blocks"]):
+                yield _sse({"type": "block", "index": i, "block": b})
+            yield _sse({"type": "done", "elapsed_ms": res.get("elapsed_ms")})
+            yield "data: [DONE]\n\n"
+
+        resp = Response(stream_with_context(gen()), mimetype="text/event-stream")
+        resp.headers["Cache-Control"] = "no-cache"
+        resp.headers["Connection"] = "keep-alive"
+        resp.headers["X-Accel-Buffering"] = "no"
+        return resp
 
 
 # --------------------------------------------------------------------- 数据集
-@app.route("/api/dataset/upload", methods=["POST"])
-def api_upload():
-    guard = need("dataset")
-    if guard:
-        return guard
-    f = request.files.get("file")
-    if not f or not f.filename:
-        return err("没有收到文件")
-    raw = f.read()
-    try:
-        rep = STATE.load(io.BytesIO(raw), f.filename)
-    except Exception as e:  # noqa: BLE001
-        return err(f"解析失败：{e}")
-    brief = STATE.agent.brief()
-    return ok({"report": rep, "state": _state_payload(), "brief": brief})
+class UploadResource(Resource):
+    def post(self):
+        guard = need("dataset")
+        if guard:
+            return guard
+        f = request.files.get("file")
+        if not f or not f.filename:
+            return err("没有收到文件", 400)
+        raw = f.read()
+        t0 = time.time()
+        try:
+            rep = STATE.load(io.BytesIO(raw), f.filename)
+        except Exception as e:  # noqa: BLE001
+            return err(f"解析失败：{e}", 400)
+        return ok({
+            "report": rep,
+            "state": _state_payload(),
+            "brief": STATE.agent.brief(),
+            "elapsed_ms": int((time.time() - t0) * 1000),
+        })
 
 
-@app.route("/api/dataset/reset", methods=["POST"])
-def api_reset():
-    guard = need("dataset")
-    if guard:
-        return guard
-    rep = STATE.load()
-    return ok({"report": rep, "state": _state_payload()})
+class ResetResource(Resource):
+    def post(self):
+        guard = need("dataset")
+        if guard:
+            return guard
+        rep = STATE.load()
+        return ok({"report": rep, "state": _state_payload()})
 
 
-@app.route("/api/dataset/sample")
-def api_sample():
+class SampleResource(Resource):
     """下载内置演示集，商家可对照自己的导出字段。"""
-    if not _user():
-        return err("未登录", 401)
-    path = os.path.join(DATA, "reviews_demo.csv")
-    return send_file(path, as_attachment=True, download_name="reviews_demo.csv",
-                     mimetype="text/csv")
+
+    def get(self):
+        if not _user():
+            return err("未登录", 401)
+        path = os.path.join(DATA, "reviews_demo.csv")
+        return send_file(path, as_attachment=True, download_name="reviews_demo.csv",
+                         mimetype="text/csv")
 
 
 # --------------------------------------------------------------------- 财务
-@app.route("/api/finance", methods=["POST", "GET"])
-def api_finance():
-    if not _user():
-        return err("未登录", 401)
-    STATE.ensure()
+def _num(v, default=None):
+    try:
+        if v is None or v == "":
+            return default
+        return float(v)
+    except (TypeError, ValueError):
+        return default
+
+
+def _fin_args():
     body = request.get_json(silent=True) or {} if request.method == "POST" else {}
     per = body.get("period") or STATE.agent.current
     ab = STATE.agent.ab
-    delta = float(body.get("delta_pt") or (abs(ab["delta_pt"]) if ab else 3.0))
-    orders = body.get("monthly_orders")
-    aov = body.get("aov")
-    onetime = float(body.get("onetime") or metrics.DEFAULT_INVEST["onetime"])
-    monthly = float(body.get("monthly") or metrics.DEFAULT_INVEST["monthly"])
+    delta = _num(body.get("delta_pt"), abs(ab["delta_pt"]) if ab else 3.0)
+    return body, per, ab, delta
 
-    fin = metrics.finance_model(STATE.df, per, delta,
-                                monthly_orders=float(orders) if orders else None,
-                                aov=float(aov) if aov else None,
-                                onetime=onetime, monthly=monthly)
-    rows = metrics.sensitivity(STATE.df, per, monthly_orders=float(orders) if orders else None,
-                              aov=float(aov) if aov else None)
-    return ok({
-        "finance": fin,
-        "sensitivity": rows,
-        "verdict": metrics.business_verdict(fin, ab),
-        "ab": ab,
-        "editable": "finance_edit" in (_user()["caps"]),
-        "defaults": metrics.DEFAULT_INVEST,
-    })
+
+class FinanceResource(Resource):
+    def get(self):
+        return self._handle()
+
+    def post(self):
+        return self._handle()
+
+    def _handle(self):
+        # 客服主管不看财务：前端会禁用入口，这里再拦一次才是真的拦住了
+        guard = need("finance")
+        if guard:
+            return guard
+        STATE.ensure()
+        body, per, ab, delta = _fin_args()
+        orders = _num(body.get("monthly_orders"))
+        aov = _num(body.get("aov"))
+        onetime = _num(body.get("onetime"), metrics.DEFAULT_INVEST["onetime"])
+        monthly = _num(body.get("monthly"), metrics.DEFAULT_INVEST["monthly"])
+
+        fin = metrics.finance_model(STATE.df, per, delta, monthly_orders=orders, aov=aov,
+                                    onetime=onetime, monthly=monthly)
+        rows = _sensitivity(per, orders, aov)
+        return ok({
+            "finance": fin,
+            "sensitivity": rows,
+            "verdict": metrics.business_verdict(fin, ab),
+            "ab": ab,
+            "editable": "finance_edit" in (_user()["caps"]),
+            "defaults": metrics.DEFAULT_INVEST,
+        })
+
+
+def _sensitivity(per, orders=None, aov=None):
+    key = ("sens", per, orders, aov)
+    return STATE.memo(key, lambda: metrics.sensitivity(STATE.df, per, monthly_orders=orders,
+                                                       aov=aov))
 
 
 # --------------------------------------------------------------------- 出图
-@app.route("/api/chart/attribution.png")
-def chart_attr():
-    if not _user():
-        return err("未登录", 401)
-    STATE.ensure()
-    per = request.args.get("period") or STATE.agent.current
-    kind = request.args.get("kind", "bar")
-    attr = metrics.attribution(STATE.df, per)
-    title = f"{per} 期 · 退货原因{'构成' if kind == 'pie' else '归因分布'}"
-    png = charts.attribution_pie(attr, title) if kind == "pie" else charts.attribution_bar(attr, title)
-    return send_file(io.BytesIO(png), mimetype="image/png")
+class ChartResource(Resource):
+    kind = "bar"
+
+    def get(self):
+        if not _user():
+            return err("未登录", 401)
+        STATE.ensure()
+        per = request.args.get("period") or STATE.agent.current
+        key = ("png", self.kind, per, request.args.get("kind", ""),
+               request.args.get("reason", ""),
+               (session.get("user") or {}).get("store", ""))
+        png = STATE.memo(key, lambda: self._render(per))
+        resp = send_file(io.BytesIO(png), mimetype="image/png")
+        resp.headers["Cache-Control"] = "public, max-age=300"
+        return resp
+
+    def _render(self, per: str) -> bytes:  # pragma: no cover - 由子类实现
+        raise NotImplementedError
 
 
-@app.route("/api/chart/finance.png")
-def chart_fin():
-    if not _user():
-        return err("未登录", 401)
-    STATE.ensure()
-    per = request.args.get("period") or STATE.agent.current
-    rows = metrics.sensitivity(STATE.df, per)
-    return send_file(io.BytesIO(charts.finance_curve(rows)), mimetype="image/png")
+class AttributionChart(ChartResource):
+    kind = "attr"
+
+    def _render(self, per):
+        kind = request.args.get("kind", "bar")
+        attr = STATE.memo(("attr", per), lambda: metrics.attribution(STATE.df, per))
+        title = f"{per} 期 · 退货原因{'构成' if kind == 'pie' else '归因分布'}"
+        return charts.attribution_pie(attr, title) if kind == "pie" \
+            else charts.attribution_bar(attr, title)
 
 
-@app.route("/api/chart/cost.png")
-def chart_cost():
-    if not _user():
-        return err("未登录", 401)
-    STATE.ensure()
-    per = request.args.get("period") or STATE.agent.current
-    rows = metrics.sensitivity(STATE.df, per)
-    labels = [n for _, n, _ in metrics.COST_FIELDS]
-    return send_file(io.BytesIO(charts.cost_stack(rows, labels)), mimetype="image/png")
+class FinanceChart(ChartResource):
+    kind = "finance"
+
+    def _render(self, per):
+        return charts.finance_curve(_sensitivity(per))
 
 
-@app.route("/api/chart/card.png")
-def chart_card():
-    if not _user():
-        return err("未登录", 401)
-    STATE.ensure()
-    from core import advice as advice_mod
+class CostChart(ChartResource):
+    kind = "cost"
 
-    code = request.args.get("reason") or "SIZE"
-    ad = advice_mod.for_reason(code, STATE.agent.ab)
-    eff = ad.get("effect") or {}
-    basis = eff.get("note") if eff.get("basis") == "measured" else "该原因未做对照实验，效果待验证"
-    png = charts.script_card(
-        classifier_name(code),
-        ad["actions"][0]["script"],
-        "本店 A/B 实测" if eff.get("basis") == "measured" else "待验证",
-        basis or "",
-        store=(session.get("user") or {}).get("store", "智愈退单"),
-    )
-    return send_file(io.BytesIO(png), mimetype="image/png")
+    def _render(self, per):
+        labels = [n for _, n, _ in metrics.COST_FIELDS]
+        return charts.cost_stack(_sensitivity(per), labels)
 
 
-def classifier_name(code: str) -> str:
+class CardChart(ChartResource):
+    kind = "card"
+
+    def _render(self, per):
+        from core import advice as advice_mod
+
+        code = request.args.get("reason") or "SIZE"
+        ad = advice_mod.for_reason(code, STATE.agent.ab)
+        eff = ad.get("effect") or {}
+        basis = eff.get("note") if eff.get("basis") == "measured" else "该原因未做对照实验，效果待验证"
+        return charts.script_card(
+            reason_name(code),
+            ad["actions"][0]["script"],
+            "本店 A/B 实测" if eff.get("basis") == "measured" else "待验证",
+            basis or "",
+            store=(session.get("user") or {}).get("store", "智愈退单"),
+        )
+
+
+def reason_name(code: str) -> str:
     from core.classifier import REASON_DEFS
     return REASON_DEFS.get(code, {}).get("name", code)
 
 
-@app.route("/api/analyze-image", methods=["POST"])
-def api_analyze_image():
+# --------------------------------------------------------------------- 图像通道
+class AnalyzeImageResource(Resource):
     """
     多模态之图像通道：把商家上传的买家实拍图与商详主图比对，
     用 PIL 算平均色相/亮度/饱和度偏移，作为「色差」这一路证据。
     只做颜色类判定，不假装能识别做工或材质。
     """
-    if not _user():
-        return err("未登录", 401)
-    f1 = request.files.get("buyer")
-    f2 = request.files.get("listing")
-    if not f1:
-        return err("请上传买家实拍图")
-    try:
-        from PIL import Image
-        import colorsys
 
-        def stat(fp):
-            img = Image.open(fp).convert("RGB").resize((96, 96))
-            px = list(img.getdata())
-            h = s = v = 0.0
-            for r, g, b in px:
-                hh, ss, vv = colorsys.rgb_to_hsv(r / 255, g / 255, b / 255)
-                h += hh
-                s += ss
-                v += vv
-            n = len(px)
-            return (h / n) * 360, s / n, v / n * 255
+    def post(self):
+        if not _user():
+            return err("未登录", 401)
+        f1 = request.files.get("buyer")
+        f2 = request.files.get("listing")
+        if not f1:
+            return err("请上传买家实拍图", 400)
+        try:
+            from PIL import Image
+            import colorsys
 
-        h1, s1, v1 = stat(f1)
-        if f2:
-            h2, s2, v2 = stat(f2)
-        else:
-            h2, s2, v2 = h1, s1, v1
-        dh = abs(h1 - h2)
-        dh = min(dh, 360 - dh)
-        feat = {"hue_shift": round(dh, 2), "sat_shift": round(s1 - s2, 4),
-                "bright_shift": round(v1 - v2, 2)}
-        from core.classifier import image_scores
-        sc = image_scores(feat)
+            def stat(fp):
+                img = Image.open(fp).convert("RGB").resize((96, 96))
+                px = list(img.getdata())
+                h = s = v = 0.0
+                for r, g, b in px:
+                    hh, ss, vv = colorsys.rgb_to_hsv(r / 255, g / 255, b / 255)
+                    h += hh
+                    s += ss
+                    v += vv
+                n = len(px)
+                return (h / n) * 360, s / n, v / n * 255
+
+            h1, s1, v1 = stat(f1)
+            if f2:
+                h2, s2, v2 = stat(f2)
+            else:
+                h2, s2, v2 = h1, s1, v1
+            dh = abs(h1 - h2)
+            dh = min(dh, 360 - dh)
+            feat = {"hue_shift": round(dh, 2), "sat_shift": round(s1 - s2, 4),
+                    "bright_shift": round(v1 - v2, 2)}
+            from core.classifier import image_scores
+            sc = image_scores(feat)
+            return ok({
+                "features": feat,
+                "evidence_score": sc,
+                "verdict": "色差证据成立" if sc["COLOR"] >= 1.5
+                           else ("色差证据较弱" if sc["COLOR"] > 0 else "未检出色差"),
+                "note": "色相阈值 8 度、亮度阈值 18、饱和度阈值 0.10 起算；"
+                        "仅作为色差这一路的加分项，不单独定因。",
+            })
+        except Exception as e:  # noqa: BLE001
+            return err(f"图像解析失败：{e}", 400)
+
+
+# --------------------------------------------------------------------- 运行信息
+class HealthResource(Resource):
+    def get(self):
+        STATE.ensure()
         return ok({
-            "features": feat,
-            "evidence_score": sc,
-            "verdict": "色差证据成立" if sc["COLOR"] >= 1.5 else ("色差证据较弱" if sc["COLOR"] > 0 else "未检出色差"),
-            "note": "色相阈值 8 度、亮度阈值 18、饱和度阈值 0.10 起算；仅作为色差这一路的加分项，不单独定因。",
+            "rows": len(STATE.df),
+            "loaded_at": STATE.loaded_at,
+            "source": STATE.source,
+            "load_ms": STATE.load_ms,
+            "dense_ready": STATE.retriever.matrix is not None if STATE.retriever else False,
         })
-    except Exception as e:  # noqa: BLE001
-        return err(f"图像解析失败：{e}")
+
+
+class MetaResource(Resource):
+    """自描述：把已注册的资源列出来，方便对接口和写文档。"""
+
+    def get(self):
+        rows = []
+        for rule in sorted(app.url_map.iter_rules(), key=lambda r: str(r)):
+            p = str(rule)
+            if not (p.startswith("/api") or p == "/healthz"):
+                continue
+            methods = sorted(m for m in rule.methods
+                             if m not in ("HEAD", "OPTIONS"))
+            rows.append({"path": p, "methods": methods,
+                         "stream": p == "/api/chat"})
+        return ok({"endpoints": rows, "count": len(rows)})
+
+
+# --------------------------------------------------------------------- 注册路由
+api.add_resource(LoginResource, "/api/login")
+api.add_resource(LogoutResource, "/api/logout")
+api.add_resource(MeResource, "/api/me")
+api.add_resource(StateResource, "/api/state")
+api.add_resource(PeriodResource, "/api/period/<string:name>")
+api.add_resource(ChatResource, "/api/chat")
+api.add_resource(UploadResource, "/api/dataset/upload")
+api.add_resource(ResetResource, "/api/dataset/reset")
+api.add_resource(SampleResource, "/api/dataset/sample")
+api.add_resource(FinanceResource, "/api/finance")
+api.add_resource(AttributionChart, "/api/chart/attribution.png")
+api.add_resource(FinanceChart, "/api/chart/finance.png")
+api.add_resource(CostChart, "/api/chart/cost.png")
+api.add_resource(CardChart, "/api/chart/card.png")
+api.add_resource(AnalyzeImageResource, "/api/analyze-image")
+api.add_resource(HealthResource, "/healthz")
+api.add_resource(MetaResource, "/api/meta")
+
+
+# --------------------------------------------------------------------- 错误兜底
+@api.representation("application/json")
+def _json_out(data, code, headers=None):
+    resp = app.response_class(json.dumps(data, ensure_ascii=False),
+                              mimetype="application/json", status=code)
+    resp.headers.extend(headers or {})
+    return resp
+
+
+def _handle_error(e):
+    code = getattr(e, "code", 500)
+    if not isinstance(code, int):
+        code = 500
+    msg = getattr(e, "description", None) or str(e) or "服务器内部错误"
+    if code >= 500:
+        app.logger.exception("unhandled error: %s", e)
+    payload = json.dumps({"ok": False, "error": msg}, ensure_ascii=False)
+    return app.response_class(payload, mimetype="application/json", status=code)
+
+
+api.handle_error = _handle_error
 
 
 # --------------------------------------------------------------------- 启动
-@app.route("/healthz")
-def healthz():
-    STATE.ensure()
-    return jsonify({"ok": True, "rows": len(STATE.df), "loaded_at": STATE.loaded_at})
-
-
 def bootstrap():
     load_accounts()
     STATE.load()
 
 
 if __name__ == "__main__":
+    t = time.time()
     bootstrap()
     port = int(os.environ.get("PORT", 5180))
+    print(f"[zhiyu-tuidan] 数据集就绪，用时 {int((time.time() - t) * 1000)} ms")
     app.run(host="127.0.0.1", port=port, debug=False, threaded=True)

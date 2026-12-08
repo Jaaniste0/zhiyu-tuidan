@@ -430,9 +430,14 @@
             } else if (j.type === "block") {
               if (first) { cur.remove(); first = false; }
               var node = renderBlock(j.block);
-              node.style.animationDelay = "0ms";
+              // 数据是一次性到齐的，错峰只做在动画上：观感仍是逐条吐出，
+              // 但不再为「打字机效果」多花一秒钟网络时间。
+              node.style.animationDelay = Math.min(j.index || 0, 12) * 32 + "ms";
               wrap.body.appendChild(node);
               scrollBottom();
+            } else if (j.type === "error") {
+              if (first) { cur.remove(); first = false; }
+              wrap.body.appendChild(renderBlock({ t: "note", v: j.message || "出错了，重试一次。" }));
             } else if (j.type === "done") {
               if (first) { cur.remove(); }
               finishTurn(wrap, receipt);
@@ -499,8 +504,9 @@
       r.appendChild(el("h4", null, "<span>检索索引</span><span>混合</span>"));
       r.appendChild(el("div", null,
         "<div style='font-size:12px;color:var(--muted);line-height:1.9'>" +
-        "文档 " + rc.rag.docs + " 条 · 词表 " + rc.rag.vocab + " · 平均长度 " + rc.rag.avg_len + "<br>" +
-        esc(rc.rag.sparse) + "<br>" + esc(rc.rag.dense_backend) + " · " + esc(rc.rag.fusion) + "</div>"));
+        "文档 " + rc.rag.docs + " 条 · 词表 " + rc.rag.vocab + " · 平均长度 " + rc.rag.avg_len +
+        "<br>" + esc(rc.rag.sparse) + "<br>" + esc(rc.rag.dense || "TF-IDF 余弦") +
+        " · " + esc(rc.rag.fusion) + "</div>"));
       r.appendChild(el("div", "note", "BM25 抓精确词，向量抓语义相近；两路按 RRF 融合，避免单路偏科。"));
       box.appendChild(r);
     }
@@ -556,6 +562,13 @@
     if (!$("#iAov").value) $("#iAov").value = fin.aov;
     if (!$("#iOnetime").value) $("#iOnetime").value = Math.round(fin.invest_onetime);
     if (!$("#iMonthly").value) $("#iMonthly").value = Math.round(fin.invest_monthly);
+
+    // 后端 PNG 按「数据集版本 + 周期」缓存，重复进入几乎零成本，直接内嵌展示
+    var img = $("#chartImg");
+    if (img) {
+      img.hidden = false;
+      img.src = "/api/chart/finance.png?period=" + encodeURIComponent(S.period || "");
+    }
 
     var g = $("#finResults");
     g.innerHTML = "";

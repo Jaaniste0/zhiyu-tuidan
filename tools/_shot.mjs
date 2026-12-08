@@ -114,6 +114,15 @@ async function main() {
     await ev(`document.querySelector(".rail-btn[data-view='fin']").click()`, 1400);
   }
 
+  if (scenario === "finchart") {
+    await ev(`document.querySelector(".rail-btn[data-view='fin']").click()`, 1600);
+    await ev(`(() => {
+      const img = document.getElementById('chartImg');
+      if (img) img.scrollIntoView({block: 'center'});
+      return img ? (img.hidden ? 'hidden' : img.naturalWidth + 'x' + img.naturalHeight) : 'noimg';
+    })()`, 900);
+  }
+
   if (scenario === "drawer") {
     await ev(`(() => {
       const i = document.getElementById('input');

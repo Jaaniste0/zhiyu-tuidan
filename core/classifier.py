@@ -22,7 +22,10 @@ from __future__ import annotations
 
 import math
 import re
-from typing import Dict, Iterable, List, Optional, Tuple
+from functools import lru_cache
+from typing import Dict, Iterable, List, Optional, Sequence, Tuple
+
+from core.fastmatch import Automaton
 
 # --------------------------------------------------------------------- 原因定义
 REASON_DEFS: Dict[str, dict] = {
@@ -226,24 +229,51 @@ FALLBACK_SUBTYPE = {
 _TOKEN_RE = re.compile(r"[\u4e00-\u9fa5A-Za-z0-9]+")
 
 
+# --------------------------------------------------------------------- 匹配器
+# 词表 → 自动机，模块导入时建一次。单条文本的匹配复杂度从
+# O(词表 × 文本长度) 降到 O(文本长度)，装载 7,380 条数据的差距是一个数量级。
+def _build_lexicon_ac() -> Automaton:
+    pats: Dict[str, List[tuple]] = {}
+    for reason, table in LEXICON.items():
+        for word, w in table.items():
+            pats.setdefault(word, []).append((reason, word, w))
+    return Automaton(pats)
+
+
+def _build_subtype_ac():
+    pats: Dict[str, List[tuple]] = {}
+    order: Dict[Tuple[str, str], int] = {}
+    for label, rules in SUBTYPE_KW.items():
+        for idx, (name, table) in enumerate(rules):
+            order[(label, name)] = idx
+            for kw, w in table.items():
+                pats.setdefault(kw, []).append((label, name, kw, w))
+    return Automaton(pats), order
+
+
+_LEX_AC = _build_lexicon_ac()
+_SUBTYPE_AC, _SUBTYPE_ORDER = _build_subtype_ac()
+
+
 def _norm(text: str) -> str:
-    return (text or "").strip()
+    return (text or "").strip().lower()
 
 
 def text_scores(text: str) -> Tuple[Dict[str, float], Dict[str, List[str]]]:
     """关键词加权求和。同一个词只计一次，避免重复堆叠刷分。"""
-    t = _norm(text)
     scores: Dict[str, float] = {k: 0.0 for k in REASON_ORDER}
     hits: Dict[str, List[str]] = {k: [] for k in REASON_ORDER}
+    t = _norm(text)
     if not t:
         return scores, hits
-    for reason, table in LEXICON.items():
-        s = 0.0
-        for word, w in table.items():
-            if word in t:
-                s += w
-                hits[reason].append(word)
-        scores[reason] = s
+    seen = set()
+    for reason, word, w in _LEX_AC.matches(t):
+        key = (reason, word)
+        if key in seen:
+            continue
+        seen.add(key)
+        scores[reason] += w
+        hits[reason].append(word)
     return scores, hits
 
 
@@ -329,16 +359,79 @@ def classify(text: str, coarse_reason: str = "", image_features: Optional[dict] 
 
 def _pick_subtype(label: str, text: str, cat1: str = "") -> str:
     rules = SUBTYPE_KW.get(label) or []
+    if not rules:
+        return FALLBACK_SUBTYPE.get(label, "未细分")
     allow = (SUBTYPE_ALLOW.get(cat1) or {}).get(label)
-    t = (text or "").lower()
-    best, best_score = "", 0
-    for name, table in rules:
-        if allow and name not in allow:
+    t = _norm(text)
+    if not t:
+        return FALLBACK_SUBTYPE.get(label, "未细分")
+    acc: Dict[str, float] = {}
+    seen = set()
+    for lb, name, kw, w in _SUBTYPE_AC.matches(t):
+        if lb != label:
             continue
-        score = sum(w for kw, w in table.items() if kw in t)
-        if score > best_score:
+        key = (lb, name, kw)
+        if key in seen:
+            continue
+        seen.add(key)
+        acc[name] = acc.get(name, 0.0) + w
+    if not acc:
+        return FALLBACK_SUBTYPE.get(label, "未细分")
+    pool = [(n, s) for n, s in acc.items() if not allow or n in allow]
+    if not pool:
+        return FALLBACK_SUBTYPE.get(label, "未细分")
+    # 分数优先，同分按词表声明顺序取首个（与逐词遍历的原始行为一致）
+    best, best_score = pool[0]
+    for name, score in pool[1:]:
+        if score > best_score or (score == best_score
+                                  and _SUBTYPE_ORDER.get((label, name), 99)
+                                  < _SUBTYPE_ORDER.get((label, best), 99)):
             best, best_score = name, score
-    return best or FALLBACK_SUBTYPE.get(label, "未细分")
+    return best if best_score > 0 else FALLBACK_SUBTYPE.get(label, "未细分")
+
+
+@lru_cache(maxsize=1 << 16)
+def _classify_cached(text: str, coarse: str, cat1: str):
+    """
+    批量装载用的缓存版本。演示集与真实导出里同句式差评大量重复，
+    缓存命中率通常在六成以上，缓存体一律返回不可变结构，避免调用方互相污染。
+    """
+    r = classify(text, coarse, None, cat1=cat1)
+    return (
+        r["label"], r["name"], r["subtype"], r["confidence"],
+        tuple((e["word"], e["weight"]) for e in r["evidence"]),
+        (r["channels"]["text"], r["channels"]["prior"], r["channels"]["image"]),
+        tuple(r["mixed_with"]),
+    )
+
+
+def classify_many(reviews: Sequence[str], coarses: Sequence[str],
+                  cat1s: Sequence[str]) -> Dict[str, list]:
+    """
+    批量归因，返回可直接挂到 DataFrame 上的列字典。
+    相比逐行 iterrows + classify，省掉 Series 构造与重复文本的重复计算。
+    """
+    labels, names, subtypes, confs, evid, chans, mixed = [], [], [], [], [], [], []
+    for rv, co, c1 in zip(reviews, coarses, cat1s):
+        lb, nm, st, cf, ev, ch, mx = _classify_cached(
+            rv or "", co or "", c1 or ""
+        )
+        labels.append(lb)
+        names.append(nm)
+        subtypes.append(st)
+        confs.append(cf)
+        evid.append([{"word": w, "weight": wt} for w, wt in ev])
+        chans.append({"text": ch[0], "prior": ch[1], "image": ch[2]})
+        mixed.append(list(mx))
+    return {
+        "归因": labels,
+        "归因名称": names,
+        "归因子类": subtypes,
+        "置信度": confs,
+        "归因证据": evid,
+        "归因通道": chans,
+        "混因": mixed,
+    }
 
 
 def classify_rows(rows: Iterable[dict]) -> List[dict]:

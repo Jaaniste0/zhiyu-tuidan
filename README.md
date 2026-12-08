@@ -84,18 +84,99 @@ export LLM_BASE_URL=https://api.deepseek.com
       │
       ▼
 [规则归因引擎]  三路打分 → softmax → argmax
-      │         文本关键词表 + 平台粗标签先验 + 图像色相/亮度偏移
+      │         文本关键词表(Aho-Corasick 一次扫描) + 平台粗标签先验 + 图像色相/亮度偏移
       ▼
 [指标与财务模型]  退货率 / 单笔损耗拆四类 / 敏感性 / 商业价值四项校验
       │
-      ├──► [混合检索]  BM25(char 1/2/3-gram) + 字符级 TF-IDF 向量 → RRF 融合
+      ├──► [混合检索]  BM25(倒排累计) + 字符级 TF-IDF 向量 → RRF 融合
       │
       ▼
 [Agent 编排]  规则意图识别 → 调工具 → 组织对话块 + 回执
       │
       ▼
-SSE 流式推送 → 前端逐块渲染
+[flask-restful 资源层]  统一返回体 / 状态码 / 按数据集版本号缓存
+      │
+      ▼
+SSE 流式推送（首字节立即返回，逐块推送）→ 前端逐块渲染
 ```
+
+### 接口层
+
+每条路由是一个 `flask_restful.Resource`，返回体统一为：
+
+```json
+{"ok": true,  "data": { ... }}
+{"ok": false, "error": "缺少必需列：review"}
+```
+
+结果类别用 HTTP 状态码表达（200 正常 / 400 参数或解析失败 / 401 未登录 / 403 无权限 / 404 不存在 / 500 服务端异常），不再靠 body 里的字段猜。`GET /api/meta` 会自描述地把已注册的 17 个端点列出来，对接口和写文档都不用翻代码。
+
+对话那条是唯一例外：SSE 必须返回原始 `Response`，flask-restful 检测到 `ResponseBase` 会原样透传，不做 JSON 序列化。
+
+| 方法 | 路径 | 说明 |
+| --- | --- | --- |
+| POST | `/api/login` `/api/logout` | 鉴权，身份在后端二次判定 |
+| GET | `/api/me` `/api/state` `/api/period/<name>` | 会话信息、看板全量、单周期切片 |
+| POST | `/api/chat` | Agent 回答；`stream: true` 走 SSE，`false` 走整包 JSON |
+| POST | `/api/dataset/upload` `/api/dataset/reset` | 上传重算、退回演示集 |
+| GET | `/api/dataset/sample` | 下载演示集对照字段 |
+| GET/POST | `/api/finance` | 利润修复测算（需 `finance` 权限） |
+| GET | `/api/chart/{attribution,finance,cost,card}.png` | 服务端出图 |
+| POST | `/api/analyze-image` | 图像通道：色相/亮度/饱和度偏移 |
+| GET | `/healthz` `/api/meta` | 运行状态、接口自描述 |
+
+### SSE 协议
+
+```
+data: {"type":"start"}                                  ← 先回执，首字节不进计算队列
+data: {"type":"meta","intent":"why","receipt":{...}}     ← 意图、回执、追问建议
+data: {"type":"block","index":4,"block":{"t":"table"}}   ← 逐块，前端按到达顺序渲染
+data: {"type":"done","elapsed_ms":18}
+data: [DONE]
+```
+
+`start` 先于计算发出，是为了让浏览器立刻拿到第一个字节：TTFB 变成一次往返，而不是「等规则引擎全部算完再建连」。出错时改发 `{"type":"error","message":...}`，前端有对应分支，不会留下一个转不动的光标。
+
+---
+
+## 五、性能
+
+优化目标是「首 token 快、接口不重复算」。改动的四处瓶颈都是实测出来的，不是猜的。
+
+| 项 | 优化前 | 优化后 | 做法 |
+| --- | --- | --- | --- |
+| 关键词匹配 | 7,380 × 300 ≈ 220 万次子串扫描 | 单条文本 O(长度) | `core/fastmatch.py` Aho-Corasick 自动机 |
+| 逐行归因 | `df.iterrows()` 构造 7,380 个 Series | 掩码取子集批量归因 | `classify_many()` + LRU 缓存（同句式差评直接命中） |
+| BM25 查询 | 每次扫全部 3,011 条文档 | 只扫命中文档 | 倒排表 + numpy 向量化累加 |
+| `/api/state` | 每次刷新都重算 KPI/归因/子维度 | 0.6 ms | 按数据集版本号缓存，换表即失效 |
+| 出图 | 每次 161 ms + 冷导入 matplotlib 1.3 s | 0.5 ms | PNG 字节按「版本 + 周期」缓存，matplotlib 后台预热 |
+| SSE | 块间 `sleep` 20–50 ms 假装打字 | 无 sleep | 打字机观感移到前端动画，不占用网络时间 |
+| 冷启动 | 装载 + 建索引 4.9 s 阻塞启动 | 0.55 s 即可服务 | 稠密索引后台线程建，首次用到时 join |
+
+`python tools/bench.py` 实测（test client，不含网络）：
+
+```
+模块导入（含 pandas）       3690.7 ms
+首次装载 + 稀疏索引          553.4 ms    解析 283 ms / BM25 260 ms
+稠密索引（后台线程）       3921.4 ms    实际 4105 ms（含 sklearn 冷导入）
+
+接口                                 首次        稳态中位数
+/api/state                    58.7 ms       0.6 ms
+/api/finance (delta=5)        24.2 ms       3.4 ms
+/api/chart/attribution.png   285.8 ms       0.7 ms
+
+提问                意图              整轮计算      SSE首块      SSE完成
+为什么皮衣退货高？         why           22.8 ms     0.6 ms    18.7 ms
+能省多少钱？            finance        10.9 ms     0.8 ms    11.1 ms
+主因是怎么变的？          compare       40.9 ms     1.1 ms    44.7 ms
+看看尺码的差评原文         evidence       9.3 ms     0.6 ms     6.0 ms
+```
+
+首块 0.6–1.1 ms、整轮 6–45 ms，是这轮优化最直观的收益：提问的即时感来自这里，而不是来自把文字拆得更碎。
+
+`tools/bench.py` 的数字只认服务端处理成本，不含 DNS/TLS/浏览器渲染——这类开销在这套部署方式下不构成瓶颈，写进来反而让对比失真。
+
+---
 
 ### 为什么归因不用大模型
 
@@ -117,7 +198,7 @@ SSE 流式推送 → 前端逐块渲染
 
 ---
 
-## 五、数据说明（请重点看这一节）
+## 六、数据说明（请重点看这一节）
 
 仓库里的 `data/reviews_demo.csv` 是**结构化仿真数据集**，不是爬虫产出的原始语料。
 
@@ -141,7 +222,7 @@ SSE 流式推送 → 前端逐块渲染
 
 ---
 
-## 六、可复现的数字
+## 七、可复现的数字
 
 `python -m tests.eval` 的实测输出：
 
@@ -161,7 +242,7 @@ SSE 流式推送 → 前端逐块渲染
 
 ---
 
-## 七、刻意的保守设计
+## 八、刻意的保守设计
 
 这几条是有意写死的，不是没做完：
 
@@ -173,16 +254,17 @@ SSE 流式推送 → 前端逐块渲染
 
 ---
 
-## 八、目录
+## 九、目录
 
 ```
 zhiyu-tuidan/
-├─ app.py                  Flask 入口：鉴权 / 状态 / 对话 SSE / 上传 / 财务 / 出图
+├─ app.py                  flask-restful 资源层：鉴权 / 状态 / 对话 SSE / 上传 / 财务 / 出图
 ├─ core/
 │  ├─ data_loader.py       pandas 装载、列别名归一、编码嗅探、校验报告
 │  ├─ classifier.py        规则归因引擎（文本 + 粗标签先验 + 图像特征）
+│  ├─ fastmatch.py         Aho-Corasick 多模式匹配（关键词一次扫描）
 │  ├─ metrics.py           退货率 / 损耗拆解 / 敏感性 / 商业价值校验 / Wilson 区间
-│  ├─ rag.py               BM25 + 字符级 TF-IDF + RRF 融合
+│  ├─ rag.py               BM25(倒排) + 字符级 TF-IDF + RRF 融合
 │  ├─ agent.py             意图识别、工具调用、对话块与回执组织
 │  ├─ advice.py            九类整改建议（动作 / 话术 / 效果依据 / 成本 / 责任）
 │  ├─ charts.py            matplotlib 服务端出图（归因、曲线、成本堆叠、话术卡）
@@ -191,11 +273,12 @@ zhiyu-tuidan/
 │  ├─ templates/           login.html / app.html
 │  └─ static/              app.css / app.js
 ├─ data/
-│  ├─ reviews_demo.csv     演示数据集（结构化仿真，见第五节）
+│  ├─ reviews_demo.csv     演示数据集（结构化仿真，见第六节）
 │  ├─ _ground_truth.csv    标注真值，仅供评测
 │  └─ dataset_meta.json    生成参数快照
 ├─ tools/
 │  ├─ build_demo_dataset.py  数据集生成器（可复算）
+│  ├─ bench.py               性能基准（接口耗时 / SSE 分段 / 上传）
 │  └─ _shot.mjs              CDP 无头浏览器截图（本地验收用）
 └─ tests/eval.py           自检与评测
 ```

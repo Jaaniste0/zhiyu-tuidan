@@ -11,27 +11,13 @@
 from __future__ import annotations
 
 import io
-import os
+import threading
 from typing import Dict, List, Optional
 
-import matplotlib
-
-matplotlib.use("Agg")
-import matplotlib.pyplot as plt
-from matplotlib import font_manager
-
-_CN_FONT = None
-for name in ("Microsoft YaHei", "Noto Sans SC", "SimHei", "FangSong"):
-    try:
-        font_manager.findfont(name, fallback_to_default=False)
-        _CN_FONT = name
-        break
-    except Exception:  # noqa: BLE001
-        continue
-
-if _CN_FONT:
-    plt.rcParams["font.sans-serif"] = [_CN_FONT]
-plt.rcParams["axes.unicode_minus"] = False
+# matplotlib 的导入本身要 500-900 ms，而/healthz、对话、看板都不出图。
+# 改成首次真正要画图时再导入，冷启动时间直接省掉这一块。
+_plt = None
+_plt_lock = threading.Lock()
 
 INK = "#1f2933"
 MUTED = "#7b8794"
@@ -39,7 +25,36 @@ GRID = "#e4e7eb"
 PALETTE = ["#c08552", "#5b7f95", "#9b6b8f", "#6f8f6a", "#b4553f", "#8a8f98", "#4f6d7a"]
 
 
+def _pyplot():
+    global _plt
+    if _plt is not None:
+        return _plt
+    with _plt_lock:
+        if _plt is not None:
+            return _plt
+        import matplotlib
+
+        matplotlib.use("Agg")
+        import matplotlib.pyplot as plt
+        from matplotlib import font_manager
+
+        cn = None
+        for name in ("Microsoft YaHei", "Noto Sans SC", "SimHei", "FangSong"):
+            try:
+                font_manager.findfont(name, fallback_to_default=False)
+                cn = name
+                break
+            except Exception:  # noqa: BLE001
+                continue
+        if cn:
+            plt.rcParams["font.sans-serif"] = [cn]
+        plt.rcParams["axes.unicode_minus"] = False
+        _plt = plt
+        return _plt
+
+
 def _fig(w=9.0, h=4.6):
+    plt = _pyplot()
     fig, ax = plt.subplots(figsize=(w, h), dpi=170)
     fig.patch.set_facecolor("white")
     for s in ("top", "right"):
@@ -74,6 +89,7 @@ def attribution_pie(attr: List[dict], title: str = "退货原因构成") -> byte
     rest = sum(a["share"] for a in attr) - sum(a["share"] for a in items)
     labels = [a["name"] for a in items] + (["其他"] if rest > 0.5 else [])
     values = [a["share"] for a in items] + ([rest] if rest > 0.5 else [])
+    plt = _pyplot()
     fig, ax = plt.subplots(figsize=(6.6, 5.2), dpi=170)
     fig.patch.set_facecolor("white")
     wedges, _ = ax.pie(values, colors=[PALETTE[i % len(PALETTE)] for i in range(len(values))],
@@ -133,6 +149,7 @@ def cost_stack(rows: List[dict], labels: List[str], title: str = "节省的成�
 def script_card(reason_name: str, script: str, basis: str, note_text: str,
                 store: str = "智愈退单") -> bytes:
     """话术卡：主播可以直接拿着念的一张竖版图。"""
+    plt = _pyplot()
     fig = plt.figure(figsize=(6.2, 3.9), dpi=180)
     fig.patch.set_facecolor("#fbf8f3")
     fig.text(0.07, 0.90, "直播话术卡", fontsize=17, color=INK, weight="bold")
@@ -164,6 +181,6 @@ def script_card(reason_name: str, script: str, basis: str, note_text: str,
 def _png(fig) -> bytes:
     buf = io.BytesIO()
     fig.savefig(buf, format="png", facecolor=fig.get_facecolor(), bbox_inches="tight")
-    plt.close(fig)
+    _pyplot().close(fig)
     buf.seek(0)
     return buf.read()

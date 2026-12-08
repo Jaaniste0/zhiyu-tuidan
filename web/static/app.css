@@ -1070,6 +1070,10 @@ input[type="range"]::-webkit-slider-thumb {
   display: block;
 }
 
+.chart-img[hidden] {
+  display: none;
+}
+
 .sens {
   width: 100%;
   border-collapse: collapse;

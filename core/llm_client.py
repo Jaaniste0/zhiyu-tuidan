@@ -15,13 +15,24 @@ import os
 import re
 from typing import Iterable, List, Optional
 
-try:
-    import requests
-except Exception:  # noqa: BLE001
-    requests = None
+_NUM_RE = re.compile(r"\d+(?:\.\d+)?")
 
 DEFAULT_BASE = os.environ.get("LLM_BASE_URL", "https://api.deepseek.com")
 DEFAULT_MODEL = os.environ.get("LLM_MODEL", "deepseek-chat")
+
+
+def _requests():
+    """requests 冷导入约 550 ms，而润色是可选层，没配 key 时一辈子用不上。"""
+    try:
+        import requests
+        return requests
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def available() -> bool:
+    return bool(os.environ.get("LLM_API_KEY") and _requests() is not None)
+
 
 SYSTEM_PROMPT = (
     "你是直播电商退货诊断报告的口播助手。你只会收到一份已经算好数字的事实包，"
@@ -30,12 +41,6 @@ SYSTEM_PROMPT = (
     "不得使用「显著」「大幅」这类无法量化的形容词，不得使用 emoji。"
     "只输出正文，不要标题、不要列表、不要解释你在做什么。"
 )
-
-_NUM_RE = re.compile(r"\d+(?:\.\d+)?")
-
-
-def available() -> bool:
-    return bool(os.environ.get("LLM_API_KEY") and requests is not None)
 
 
 def _numbers(text: str) -> List[str]:
@@ -58,6 +63,7 @@ def polish(facts: dict, timeout: float = 12.0) -> Optional[dict]:
     if not available():
         return None
     key = os.environ["LLM_API_KEY"]
+    requests = _requests()
     payload = {
         "model": os.environ.get("LLM_MODEL", DEFAULT_MODEL),
         "messages": [

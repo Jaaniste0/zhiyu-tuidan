@@ -109,6 +109,7 @@ def main():
 
     hr("6. 混合检索可复现性")
     r = rag.build(df)
+    r.ensure_dense()          # 稠密索引在后台线程建，检查前先等它建完
     print(f"  索引 {r.info()}")
     a1 = r.search("尺码偏小穿过紧", topk=5)
     a2 = r.search("尺码偏小穿过紧", topk=5)

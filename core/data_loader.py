@@ -98,7 +98,9 @@ def _map_columns(df: pd.DataFrame) -> Tuple[pd.DataFrame, Dict[str, str], List[s
     mapping: Dict[str, str] = {}
     used = set()
     for std, aliases in FIELD_ALIASES.items():
-        for a in aliases:
+        # 标准名本身也作为别名兜底：有的系统导出就是英文表头（review / sku_id），
+        # 不接受自己才能读的表没有意义。
+        for a in list(aliases) + [std]:
             key = _norm_col(a)
             if key in lookup and lookup[key] not in used:
                 mapping[std] = lookup[key]
@@ -141,6 +143,7 @@ def build_dataset(source=None, filename: str = "reviews_demo.csv") -> dict:
     df0 = _read_any(io.BytesIO(raw), filename)
     rows_in = len(df0)
     df, mapping, missing = _map_columns(df0)
+    df = df.reset_index(drop=True)
 
     notes: List[str] = []
     if missing:
@@ -195,32 +198,30 @@ def build_dataset(source=None, filename: str = "reviews_demo.csv") -> dict:
     df.loc[df["product_name"] == "", "product_name"] = df["sku_id"]
 
     # ---- 归因（只对退货行跑，未退货行不参与原因分布）
-    labels, names, subtypes, confs, evidences, channels, mixed = [], [], [], [], [], [], []
-    for _, r in df.iterrows():
-        if r["is_return"]:
-            res = classifier.classify(r["review"], r["coarse_reason"], cat1=r["cat1"])
-            labels.append(res["label"])
-            names.append(res["name"])
-            subtypes.append(res["subtype"])
-            confs.append(res["confidence"])
-            evidences.append(res["evidence"])
-            channels.append(res["channels"])
-            mixed.append(res["mixed_with"])
+    # 用布尔掩码取子集后批量归因，再整体写回列，避免逐行构造 Series。
+    mask = df["is_return"].to_numpy()
+    n_all = len(df)
+    cols = classifier.classify_many(
+        df["review"].to_numpy()[mask],
+        df["coarse_reason"].to_numpy()[mask],
+        df["cat1"].to_numpy()[mask],
+    )
+    blank = {"归因": "", "归因名称": "", "归因子类": "", "置信度": 0.0,
+             "归因证据": lambda: [], "归因通道": lambda: {}, "混因": lambda: []}
+    for col in ("归因", "归因名称", "归因子类", "置信度", "归因证据", "归因通道", "混因"):
+        empty = blank[col]
+        if callable(empty):
+            seq = [empty() for _ in range(n_all)]
         else:
-            labels.append("")
-            names.append("")
-            subtypes.append("")
-            confs.append(0.0)
-            evidences.append([])
-            channels.append({})
-            mixed.append([])
-    df["归因"] = labels
-    df["归因名称"] = names
-    df["归因子类"] = subtypes
-    df["置信度"] = confs
-    df["归因证据"] = evidences
-    df["归因通道"] = channels
-    df["混因"] = mixed
+            seq = [empty] * n_all
+        values = cols[col]
+        pos = 0
+        for i, hit in enumerate(mask):
+            if hit:
+                seq[i] = values[pos]
+                pos += 1
+        df[col] = seq
+    df["置信度"] = df["置信度"].astype(float)
     df["单均损耗"] = df[["ship_cost", "pack_cost", "depr_cost", "cs_cost"]].sum(axis=1)
 
     # 周期：导出没有「数据周期」列时，按订单时间自然周切分
