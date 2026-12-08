@@ -140,6 +140,19 @@ def _sort_periods(ps: List[str]) -> List[str]:
     return sorted(ps, key=_period_key)
 
 
+# 周期在数据里是代码（P1/P2/W7A），但商家看不懂代码。
+# 回答里凡是出现「哪一段数据」，一律换成这个说法；回执里的技术字段仍保留代码，
+# 两处都能对得上，调接口和看界面的人才不会各说各的。
+PERIOD_CN = {
+    "P1": "第1-2周", "P2": "第3-4周", "P3": "第5-6周",
+    "W7A": "第7周A组（原话术）", "W7B": "第7周B组（加提示）",
+}
+
+
+def pcn(p) -> str:
+    return PERIOD_CN.get(p, str(p) if p else "当前周期")
+
+
 def _grams(s: str, n: int = 2) -> set:
     t = re.sub(r"\s+", "", s or "")
     return {t[i:i + n] for i in range(max(0, len(t) - n + 1))}
@@ -323,21 +336,21 @@ class StoreAgent:
         row = next((r for r in metrics.attribution(self.df, per) if r["code"] == code), None)
         name = classifier.REASON_DEFS.get(code, {}).get("name", code)
         if not row:
-            return {"title": name, "blocks": [p(f"{per} 期没有归到「{name}」的退货单。")]}
+            return {"title": name, "blocks": [p(f"{pcn(per)}没有归到「{name}」的退货单。")]}
 
         base = next((r for r in metrics.attribution(self.df, self.baseline)
                      if r["code"] == code), None)
         delta = f"{row['share'] - base['share']:+.1f} pt" if base else "—"
 
         blocks = [
-            h(f"{name} · {per} 期"),
+            h(f"{name} · {pcn(per)}"),
             chips([
                 ("退货单", f"{row['count']} 单", "slate"),
                 ("占退货总数", PCT(row["share"]), "amber"),
                 ("损耗", MONEY(row["loss"]), "rose"),
                 ("平均置信度", f"{row['avg_conf']:.2f}", "teal"),
             ]),
-            p(f"相对基线 {self.baseline} 期占比 {PCT(base['share']) if base else '—'}，"
+            p(f"相对基线 {pcn(self.baseline)}占比 {PCT(base['share']) if base else '—'}，"
               f"变化 {delta}。"),
         ]
 
@@ -370,7 +383,7 @@ class StoreAgent:
         else:
             blocks.append(note("效果依据：该类未做过对照实验，不给预估数字，标「待验证」。"))
         blocks.append(note(f"落地成本：{ad['cost']} · 责任人：{ad['owner']}"))
-        return {"title": f"{name} · {per}", "blocks": blocks,
+        return {"title": f"{name} · {pcn(per)}", "blocks": blocks,
                 "meta": {"kind": "reason", "code": code, "period": per}}
 
     def _detail_subtype(self, code: str, subtype: str, per: str) -> dict:
@@ -379,12 +392,12 @@ class StoreAgent:
                         & (self.df["归因"] == code) & (self.df["归因子类"] == subtype)]
         if scope.empty:
             return {"title": f"{name} · {subtype}",
-                    "blocks": [p(f"{per} 期没有落在这个子维度的退货单。")]}
+                    "blocks": [p(f"{pcn(per)}没有落在这个子维度的退货单。")]}
 
         loss = float(scope["单均损耗"].sum())
         blocks = [
             h(f"{subtype}"),
-            p(f"归属主因：{name} · {per} 期"),
+            p(f"归属主因：{name} · {pcn(per)}"),
             chips([
                 ("单数", f"{len(scope)} 单", "amber"),
                 ("单均损耗", f"{loss / len(scope):.1f} 元", "slate"),
@@ -413,7 +426,7 @@ class StoreAgent:
         attr = metrics.attribution(self.df, per)
         top = attr[0] if attr else None
         blocks = [
-            h(f"{per} 期退货诊断"),
+            h(f"{pcn(per)}退货诊断"),
             chips([
                 ("退货率", PCT(k["return_rate"]), "amber"),
                 ("退货订单", f"{k['returns']} 单", "slate"),
@@ -421,7 +434,7 @@ class StoreAgent:
                 ("单笔损耗", f"{k['loss_per_return']:.1f} 元", "teal"),
             ]),
             p(f"本期共 {k['orders']} 单，退货 {k['returns']} 单。"
-              + (f"相比 {self.baseline} 期退货率 {PCT(k['compare']['return_rate'])}，"
+              + (f"相比 {pcn(self.baseline)}退货率 {PCT(k['compare']['return_rate'])}，"
                  f"变化 {k['compare']['delta_pt']:+.2f} 个百分点。" if k.get("compare") else "")),
         ]
         if attr:
@@ -436,7 +449,7 @@ class StoreAgent:
                             f"贡献损耗 {MONEY(top['loss'])}。"))
         tools = [{"name": "metrics.kpi", "detail": f"period={per}", "rows": k["orders"]},
                  {"name": "metrics.attribution", "detail": f"groupby=归因, period={per}", "rows": k["returns"]}]
-        return blocks, self._receipt("overview", tools, f"{per} 期全部订单 {k['orders']} 单",
+        return blocks, self._receipt("overview", tools, f"{pcn(per)}全部订单 {k['orders']} 单",
                                     formula=["退货率 = 退货订单 ÷ 总订单", "损耗 = Σ(退回运费+包装+折价+客服)"])
 
     # ------------------------------------------------------------------ 范围外
@@ -512,7 +525,7 @@ class StoreAgent:
                 ("高出", f"{rate - store_rate:+.1f} pt", "rose"),
                 ("退货单", f"{len(ret)} / {len(g)}", "teal"),
             ]),
-            p(f"{per} 期这款出了 {len(g)} 单，退回 {len(ret)} 单。"
+            p(f"{pcn(per)}这款出了 {len(g)} 单，退回 {len(ret)} 单。"
               f"损耗落在 {MONEY(ret['单均损耗'].sum())}。"),
         ]
         if attr:
@@ -545,7 +558,7 @@ class StoreAgent:
         tools = [{"name": "metrics.attribution", "detail": f"sku={sku['sku_id']}, period={per}", "rows": len(ret)},
                  {"name": "metrics.subtype_split", "detail": "groupby=归因子类", "rows": len(subs)},
                  {"name": "rag.search", "detail": f"query={sku['cat2']}, sku={sku['sku_id']}", "rows": len(ev)}]
-        return blocks, self._receipt("why", tools, f"{sku['name']} · {per} 期 {len(g)} 单",
+        return blocks, self._receipt("why", tools, f"{sku['name']} · {pcn(per)} {len(g)} 单",
                                     evidence=ev, formula=["该款退货率 = 该款退货单 ÷ 该款订单"])
 
     def _why_reason(self, reason, period):
@@ -580,7 +593,7 @@ class StoreAgent:
         tools = [{"name": "metrics.attribution", "detail": f"period={per}", "rows": k["returns"]},
                  {"name": "metrics.subtype_split", "detail": f"label={reason}", "rows": len(subs)},
                  {"name": "rag.search", "detail": f"label={reason}", "rows": len(ev)}]
-        return blocks, self._receipt("why", tools, f"{per} 期 · 该原因 {row['count'] if row else 0} 单",
+        return blocks, self._receipt("why", tools, f"{pcn(per)} · 该原因 {row['count'] if row else 0} 单",
                                     evidence=ev)
 
     def _ans_compare(self, q, sku, reason, period):
@@ -596,22 +609,22 @@ class StoreAgent:
         app_b = (self.df[(self.df["period"] == b) & (self.df["cat1"] == "服饰")].shape[0]
                  / max(1, len(self.df[self.df["period"] == b])) * 100)
 
-        blocks = [h(f"主因迁移：{a} → {b}")]
+        blocks = [h(f"主因迁移：{pcn(a)} → {pcn(b)}")]
         if cmp_["shifted"]:
             blocks.append(p(f"主因已经从「{cmp_['top_from']['name']}」转向「{cmp_['top_to']['name']}」。"))
         else:
             blocks.append(p(f"两期主因同为「{cmp_['top_to']['name']}」，但内部结构有变化。"))
         rows6 = cmp_["rows"][:6]
         blocks.append(table(
-            ["原因", f"{a}", f"{b}", "变化"],
+            ["原因", pcn(a), pcn(b), "变化"],
             [[r["name"], PCT(r["a_share"]), PCT(r["b_share"]), f"{r['delta_pt']:+.1f} pt"]
              for r in rows6],
             items=[{"kind": "reason", "code": r["code"]} for r in rows6],
         ))
         blocks.append(h("为什么变了（从数据里找的结构性变化）"))
         blocks.append(ul([
-            f"承运商：{a} 期主力 {va.index[0] if len(va) else '—'} → {b} 期主力 {vb.index[0] if len(vb) else '—'}",
-            f"直播场次：{a} 期「{ca.index[0] if len(ca) else '—'}」 → {b} 期「{cb.index[0] if len(cb) else '—'}」",
+            f"承运商：{pcn(a)}主力 {va.index[0] if len(va) else '—'} → {pcn(b)}主力 {vb.index[0] if len(vb) else '—'}",
+            f"直播场次：{pcn(a)}「{ca.index[0] if len(ca) else '—'}」 → {pcn(b)}「{cb.index[0] if len(cb) else '—'}」",
             f"服饰订单占比：{PCT(app_a)} → {PCT(app_b)}",
             f"退货率：{PCT(cmp_['kpi_from']['return_rate'])} → {PCT(cmp_['kpi_to']['return_rate'])}"
             f"（{cmp_['kpi_to']['return_rate'] - cmp_['kpi_from']['return_rate']:+.2f} pt）",
@@ -625,7 +638,7 @@ class StoreAgent:
             ))
         tools = [{"name": "metrics.compare_periods", "detail": f"{a} vs {b}", "rows": self.df[self.df["period"].isin([a, b])].shape[0]},
                  {"name": "pandas.groupby", "detail": "vendor / campaign / cat1 结构对比", "rows": 3}]
-        return blocks, self._receipt("compare", tools, f"{a} 与 {b} 两期对比",
+        return blocks, self._receipt("compare", tools, f"{pcn(a)} 与 {pcn(b)} 两期对比",
                                     formula=["份额变化 = 本期占比 − 基期占比"])
 
     def _ans_advice(self, q, sku, reason, period):
@@ -648,7 +661,7 @@ class StoreAgent:
                 blocks.append(note("效果依据：未做对照实验，此处不给预估数字。"))
             blocks.append(note(f"投入：{ad['cost']} · 责任：{ad['owner']}"))
         tools = [{"name": "advice.rank_by_impact", "detail": "share × loss", "rows": len(ranked)}]
-        return blocks, self._receipt("advice", tools, f"{per} 期 · 前 3 项原因")
+        return blocks, self._receipt("advice", tools, f"{pcn(per)} · 前 3 项原因")
 
     def _ans_finance(self, q, sku, reason, period):
         per = period or self.current
@@ -682,7 +695,7 @@ class StoreAgent:
         blocks.append(ul([f"{c['item']} → {'通过' if c['pass'] else '未通过'}（{c['detail']}）" for c in verdict["checks"]]))
         tools = [{"name": "metrics.finance_model", "detail": f"period={per}, delta={delta:.2f}pt", "rows": 1},
                  {"name": "metrics.business_verdict", "detail": "4 项校验", "rows": 4}]
-        return blocks, self._receipt("finance", tools, f"{per} 期基线 + 月度折算",
+        return blocks, self._receipt("finance", tools, f"{pcn(per)}基线 + 月度折算",
                                     formula=fin["formula"], extra={"finance": fin, "verdict": verdict})
 
     def _ans_ab(self, q, sku, reason, period):
@@ -730,7 +743,7 @@ class StoreAgent:
         blocks = [h("数据来源与口径")]
         blocks.append(ul([
             f"样本：{rep.get('rows', len(self.df))} 条订单评价记录，其中退货 {rep.get('returns', int(self.df['is_return'].sum()))} 条",
-            f"周期：{'、'.join(self.periods)}",
+            f"周期：{'、'.join(pcn(x) for x in self.periods)}",
             f"商品：{self.df['sku_id'].nunique()} 个 SKU，覆盖 { '、'.join(sorted(set(self.df['cat2']))[:6]) }",
             f"字段：订单编号、下单时间、商品、成交金额、是否退货、平台退货原因、评价原文、成本拆解",
         ]))
@@ -773,7 +786,7 @@ class StoreAgent:
         blocks = [h("本周退货主因已切换")]
         if cmp_["shifted"] and top:
             blocks.append(p(
-                f"{per} 期主因从「{prev}」转向「{top['name']}」，后者占退货 {PCT(top['share'])}。"
+                f"{pcn(per)}主因从「{prev}」转向「{top['name']}」，后者占退货 {PCT(top['share'])}。"
                 f"退货率从 {PCT(cmp_['kpi_from']['return_rate'])} 走到 {PCT(cmp_['kpi_to']['return_rate'])}，"
                 f"并没有因为物流整改而降下来。"))
             rise = cmp_["biggest_rise"]
@@ -786,7 +799,7 @@ class StoreAgent:
                      ["退货率", f"{cmp_['kpi_to']['return_rate'] - cmp_['kpi_from']['return_rate']:+.2f} pt", "总量未降，问题性质已变"]],
                 ))
         else:
-            blocks.append(p(f"{per} 期主因是「{top['name'] if top else '—'}」，占 {PCT(top['share']) if top else '—'}。"))
+            blocks.append(p(f"{pcn(per)}主因是「{top['name'] if top else '—'}」，占 {PCT(top['share']) if top else '—'}。"))
 
         if top:
             ad = advice_mod.for_reason(top["code"], self.ab)
@@ -810,6 +823,6 @@ class StoreAgent:
                  {"name": "metrics.compare_periods", "detail": "主因迁移判定", "rows": len(cmp_["rows"])},
                  {"name": "metrics.finance_model", "detail": f"delta={delta}pt", "rows": 1}]
         return {"blocks": blocks,
-                "receipt": self._receipt("brief", tools, f"上传后自动分析 · {per} 期",
+                "receipt": self._receipt("brief", tools, f"上传后自动分析 · {pcn(per)}",
                                          formula=["主因迁移：两期 argmax 不同即判定为迁移"],
                                          extra={"finance": fin})}

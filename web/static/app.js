@@ -35,10 +35,21 @@
     t._h = setTimeout(function () { t.className = "toast"; }, 2400);
   }
 
+  // 周期标签。W7A/W7B 不是两个星期，是同一条周的实验组与对照组，
+  // 直接写 A/B 商家看不懂，所以按钮上就把「原话术」「加提示」写出来。
   var PERIOD_LABEL = {
-    P1: "第1-2周", P2: "第3-4周", P3: "第5-6周", W7A: "第7周·A", W7B: "第7周·B"
+    P1: "第1-2周", P2: "第3-4周", P3: "第5-6周",
+    W7A: "第7周·原话术", W7B: "第7周·加提示"
+  };
+  var PERIOD_HINT = {
+    P1: "第 1-2 周：物流破损高发期，同时是全系统的对比基线",
+    P2: "第 3-4 周：换顺丰特惠、加珍珠棉护角之后的头两周",
+    P3: "第 5-6 周：物流压下去之后，尺码问题抬头成第一主因",
+    W7A: "第 7 周话术实验 A 组：沿用原话术，只看尺码原因",
+    W7B: "第 7 周话术实验 B 组：开价前加一句尺码提示"
   };
   function plabel(p) { return PERIOD_LABEL[p] || p || "—"; }
+  function phint(p) { return PERIOD_HINT[p] || ""; }
 
   /* ---------------------------------------------------------------- 登录态 */
   function loadState() {
@@ -72,6 +83,7 @@
     $("#dataPill").textContent = (r.rows || 0).toLocaleString() + " 单 · " + (r.returns || 0).toLocaleString() + " 退货";
     $("#ragPill").textContent = "索引 " + (st.rag ? st.rag.docs.toLocaleString() : 0) + " 条差评";
     $("#stageSub").textContent = "当前周期 " + plabel(st.current) + " · 对比基线 " + plabel(st.baseline);
+    $("#stageSub").title = phint(st.current);
     document.querySelector(".rail-btn[data-view='fin']").disabled =
       st.user.caps.indexOf("finance") < 0;
 
@@ -80,6 +92,7 @@
     st.periods.forEach(function (p) {
       var b = el("button", p === S.period ? "on" : "", plabel(p));
       b.type = "button";
+      b.title = phint(p);
       b.addEventListener("click", function () {
         S.period = p;
         $$("#segPeriod button").forEach(function (x) { x.classList.remove("on"); });
@@ -91,6 +104,7 @@
           S.state.subtypes = j.data.subtypes;
           paintDash();
           $("#stageSub").textContent = "当前周期 " + plabel(p) + " · 对比基线 " + plabel(S.state.baseline);
+          $("#stageSub").title = phint(p);
           toast("已切到 " + plabel(p) + "，后续提问按这个周期算");
         });
       });
