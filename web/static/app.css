@@ -80,21 +80,34 @@ button { cursor: pointer; border: none; background: none; }
 }
 .brand em { font-style: italic; color: var(--ink-2); }
 
-/* 大字是首屏唯一的主角：字号拉大，鼠标放上去轻微放大，
-   transform-origin 钉在左侧，行尾不会被推出容器。 */
+/* 大字是首屏唯一的主角：字号拉大。动效落在每个字上，不是整块缩放。 */
 .gate-pitch h1 {
   margin: 0;
   font-size: clamp(40px, 4.15vw, 64px);
   line-height: 1.26;
   font-weight: 600;
   letter-spacing: -.02em;
-  transform-origin: 0 50%;
-  transition: transform .55s cubic-bezier(.2, .7, .3, 1);
   cursor: default;
 }
-.gate-pitch h1:hover { transform: scale(1.045); }
-/* .rv.in 的 transform:none 比上面这条更具体，会把放大盖掉；这里用同等具体的选择器压回去 */
-html.js .gate-pitch h1.rv.in:hover { transform: scale(1.045); }
+
+/* 逐字入场 + 逐字悬停波浪。JS 把每个汉字包成 .ch 并写入 --i 序号，
+   CSS 只管按序号错峰，这样改文案不用动样式。 */
+.gate-pitch h1 .ch {
+  display: inline-block;
+  /* backwards 而不是 both：动画结束后不能再占着 transform，否则 hover 的位移会被关键帧盖掉 */
+  animation: chRise .68s cubic-bezier(.2, .7, .3, 1) backwards;
+  animation-delay: calc(var(--i) * 42ms);
+  transition: transform .34s cubic-bezier(.2, .7, .3, 1), color .34s;
+}
+@keyframes chRise {
+  from { opacity: 0; transform: translateY(16px) rotate(3deg); }
+  to   { opacity: 1; transform: none; }
+}
+.gate-pitch h1:hover .ch {
+  transform: translateY(-6px) scale(1.055);
+  transition-delay: calc(var(--i) * 22ms);
+}
+.gate-pitch h1 .ch:hover { color: var(--accent); }
 
 .gate-pitch h1 em {
   font-style: normal;
@@ -156,7 +169,8 @@ html:not(.js) .pitch-more { opacity: 1; transform: none; }
 }
 
 @media (prefers-reduced-motion: reduce) {
-  .gate-pitch h1:hover { transform: none; }
+  .gate-pitch h1 .ch { animation: none; }
+  .gate-pitch h1:hover .ch { transform: none; }
   .pitch-more { transition: none; }
 }
 

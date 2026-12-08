@@ -128,17 +128,41 @@
   items.forEach(function (el) { io.observe(el); });
 })();
 
-/* 首屏只给大字与两行小字。下面那块能力清单等用户真正动了才出现：
-   滚动、移动鼠标、触摸、按键、点击，任意一种都算。 */
+/* 把标题拆成单字。保留 <br> 与 <em> 的结构，只替换文本节点；
+   每个字带一个 --i，动画与悬停波浪的错峰全由 CSS 按这个序号算。 */
+(function () {
+  var title = document.getElementById("pitchTitle");
+  if (!title) return;
+  var i = 0;
+  function walk(node) {
+    if (node.nodeType === 3) {
+      var frag = document.createDocumentFragment();
+      Array.prototype.forEach.call(node.nodeValue || "", function (ch) {
+        if (!ch.trim()) { frag.appendChild(document.createTextNode(ch)); return; }
+        var s = document.createElement("span");
+        s.className = "ch";
+        s.textContent = ch;
+        s.style.setProperty("--i", i++);
+        frag.appendChild(s);
+      });
+      if (node.parentNode) node.parentNode.replaceChild(frag, node);
+    } else {
+      Array.prototype.slice.call(node.childNodes).forEach(walk);
+    }
+  }
+  Array.prototype.slice.call(title.childNodes).forEach(walk);
+})();
+
+/* 首屏只给大字与两行小字。能力清单只认滚轮：用户真的滑动鼠标滚轮才出现，
+   移动鼠标、点击、键盘都不算——这几个动作在填登录表时太容易误触发。 */
 (function () {
   var pitch = document.getElementById("gatePitch");
   if (!pitch) return;
-  var events = ["wheel", "scroll", "pointermove", "keydown", "touchstart", "click"];
   function engage() {
     pitch.classList.add("engaged");
-    events.forEach(function (k) { window.removeEventListener(k, engage, true); });
+    window.removeEventListener("wheel", engage, true);
   }
-  events.forEach(function (k) { window.addEventListener(k, engage, true); });
+  window.addEventListener("wheel", engage, true);
 })();
 </script>
 

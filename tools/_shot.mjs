@@ -96,7 +96,27 @@ async function main() {
     return r.result && r.result.value;
   };
 
-  if (scenario === "rvcheck") {
+  if (scenario === "wheelcheck") {
+    await go(BASE + "/login");
+    const op = () => ev(`getComputedStyle(document.getElementById('pitchMore')).opacity`, 120);
+    const a = await op();
+    await ev(`window.dispatchEvent(new PointerEvent('pointermove', {bubbles:true}))`, 350);
+    const b = await op();
+    await ev(`window.dispatchEvent(new WheelEvent('wheel', {bubbles:true, deltaY:180}))`, 900);
+    const c = await op();
+    console.log("WHEELCHECK initial:", a, "after pointermove:", b, "after wheel:", c);
+  }
+
+  if (scenario === "chprobe") {
+    await go(BASE + "/login");
+    console.log("CH count:", await ev(`document.querySelectorAll('#pitchTitle .ch').length`, 150));
+    console.log("CH opacity:", await ev(`getComputedStyle(document.querySelector('#pitchTitle .ch')).opacity`, 150));
+    const r = await ev(`(() => { const b=document.getElementById('pitchTitle').getBoundingClientRect(); return {x:b.x+b.width/2, y:b.y+b.height/2}; })()`, 150);
+    console.log("rect:", r);
+    await S("Input.dispatchMouseEvent", { type: "mouseMoved", x: r.x, y: r.y });
+    await sleep(1200);
+    console.log("CH hovered:", await ev(`(() => { const e=document.querySelector('#pitchTitle .ch'); return getComputedStyle(e).transform + ' / ' + getComputedStyle(e).color; })()`, 150));
+  } else if (scenario === "rvcheck") {
     await go(BASE + "/login");
     const before = await ev(`getComputedStyle(document.querySelector('.pitch-foot')).opacity`, 200);
     const canScroll = await ev(`document.documentElement.scrollHeight > window.innerHeight`, 200);
@@ -111,15 +131,12 @@ async function main() {
     await ev(`document.getElementById('demoToggle').click()`, 600);
   } else if (scenario === "loginactive") {
     await go(BASE + "/login");
-    await ev(`window.dispatchEvent(new PointerEvent('pointermove', {bubbles:true}))`, 1000);
+    await ev(`window.dispatchEvent(new WheelEvent('wheel', {bubbles:true, deltaY:180}))`, 1000);
   } else if (scenario === "loginhover") {
     await go(BASE + "/login");
-    await S("DOM.enable");
-    await S("CSS.enable");
-    const { root } = await S("DOM.getDocument", { depth: -1 });
-    const { nodeId } = await S("DOM.querySelector", { nodeId: root.nodeId, selector: "#pitchTitle" });
-    if (nodeId) await S("CSS.forcePseudoState", { nodeId, forcedPseudoClasses: ["hover"] });
-    await sleep(900);
+    const r = await ev(`(() => { const b=document.getElementById('pitchTitle').getBoundingClientRect(); return {x:b.x+b.width/2, y:b.y+b.height/2}; })()`, 150);
+    await S("Input.dispatchMouseEvent", { type: "mouseMoved", x: r.x, y: r.y });
+    await sleep(1200);
   } else {
     await go(BASE + "/login");
     await ev(`(() => {
