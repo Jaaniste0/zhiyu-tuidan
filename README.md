@@ -42,7 +42,7 @@ python -m tests.eval
 ```
 
 可选：配置大模型只用于润色开场句（不参与判定，输出若含事实包外的数字会被丢弃）。
-在项目根目录建一个 `.env`（已在 `.gitignore` 里，不会进仓库也不会进打包产物）：
+把 `.env.example` 复制成 `.env` 再填自己的 key（`.env` 已在 `.gitignore` 里，不会进仓库也不会进打包产物）：
 
 ```
 LLM_API_KEY=sk-...
