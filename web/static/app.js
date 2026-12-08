@@ -474,11 +474,21 @@
     paintReceipt(receipt);
   }
 
+  var INTENT_CN = {
+    overview: "整体概览", why: "单品归因", compare: "主因迁移", finance: "财务测算",
+    advice: "整改建议", evidence: "证据检索", ab: "A/B 验证", dataset: "数据口径",
+    capability: "能力说明", chat: "日常对话", offtopic: "范围外"
+  };
+
   function paintReceipt(rc) {
     var box = $("#p-rc");
     box.innerHTML = "";
     var d = el("div", "dcard");
-    d.appendChild(el("h4", null, "<span>本轮工具调用</span><span>" + esc(rc.intent) + "</span>"));
+    d.appendChild(el("h4", null, "<span>本轮工具调用</span><span>" +
+      esc(INTENT_CN[rc.intent] || rc.intent) + "</span>"));
+    if (!rc.tools || !rc.tools.length) {
+      d.appendChild(el("div", "tool-line", "<code>—</code><span>这一轮没有查数据，也未调用任何工具</span>"));
+    }
     (rc.tools || []).forEach(function (t) {
       d.appendChild(el("div", "tool-line",
         "<code>" + esc(t.name) + "</code><span>" + esc(t.detail || "") +

@@ -114,6 +114,15 @@ async function main() {
     await ev(`document.querySelector(".rail-btn[data-view='fin']").click()`, 1400);
   }
 
+  if (scenario === "offtopic") {
+    await ev(`(() => {
+      const i = document.getElementById('input');
+      i.value = '今天天气怎么样';
+      document.getElementById('sendBtn').click();
+      return 1;
+    })()`, 2400);
+  }
+
   if (scenario === "probe") {
     // 量三件事：页面是否还能整体滚、回执栏页签是否钉住、回执栏是否独立滚动
     await ev(`(() => {

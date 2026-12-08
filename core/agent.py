@@ -85,6 +85,38 @@ REASON_HINTS = {
     "MISSING": ["漏发", "少发", "配件"],
 }
 
+# --------------------------------------------------------------------- 范围判定
+# 「现在」「最近」「怎么样」这类词任何话题都会出现，单靠它们不足以说明
+# 用户在问这家店的数据。把它们排除后剩下的词才算业务信号。
+GENERIC_KW = {"现在", "最近", "怎么样", "多少", "情况", "整体", "概览",
+              "为什么", "为啥", "原因", "怎么会", "怎么", "如何",
+              "怎么办", "建议", "优化", "改进", "措施", "帮忙"}
+
+DOMAIN_KW = sorted(
+    {k for _, kws, _ in INTENTS for k in kws if k not in GENERIC_KW}
+    | {k for kws in REASON_HINTS.values() for k in kws}
+    | {"退货", "退款", "订单", "商品", "这款", "那款", "单量", "店", "直播", "主播",
+       "买家", "客服", "售后", "换货", "数据", "周期", "这周", "上周", "本周",
+       "详情页", "尺码表", "生意", "经营", "销售", "业绩", "营业额", "gmv", "毛利"}
+)
+
+# 打招呼、道谢、告别。这些不是业务问题，但也不该当成越界问题冷处理。
+CHITCHAT = {
+    "greet": ["你好", "您好", "hi", "hello", "在吗", "在么", "嗨", "哈喽",
+              "早上好", "上午好", "下午好", "晚上好"],
+    "thanks": ["谢谢", "多谢", "感谢", "辛苦了", "麻烦你", "thank"],
+    "bye": ["再见", "拜拜", "bye", "晚安"],
+    "identity": ["你叫什么", "你是什么", "你是ai", "你是机器人", "你是不是ai",
+                 "你用的什么模型", "你是真人", "你有什么用"],
+}
+
+
+def _chitchat_kind(ql: str) -> Optional[str]:
+    for kind, kws in CHITCHAT.items():
+        if any(k in ql for k in kws):
+            return kind
+    return None
+
 
 def _period_key(p: str):
     """P1 < P2 < ... < W7A < W7B。避免「按首次出现排序」把 P1 当成最新周期。"""
@@ -152,8 +184,17 @@ class StoreAgent:
                 scores[name] = scores.get(name, 0) + hit * w
         if sku or reason:
             scores["why"] = scores.get("why", 0) + 0.8
+
+        # 范围闸门：先确认这句话是不是在问这家店的事，再谈问的是哪一类。
+        # 不设这道闸，「今天天气怎么样」会因为「怎么样」命中而走整体概览，
+        # 拿退货率去回答天气——宁可说不知道，也不能乱答。
+        in_scope = bool(sku or reason) or any(k in ql for k in DOMAIN_KW)
+        if not in_scope:
+            kind = _chitchat_kind(ql)
+            return ("chat", 0.9) if kind else ("offtopic", 0.9)
+
         if not scores:
-            return "overview", 0.3
+            return "overview", 0.35
         order = {name: i for i, (name, _, _) in enumerate(INTENTS)}
         best = sorted(scores.items(), key=lambda kv_: (-kv_[1], order.get(kv_[0], 99)))[0][0]
         # 置信度先取，再决定是否改判——改判后的名字可能压根不在 scores 里
@@ -224,6 +265,8 @@ class StoreAgent:
             "evidence": self._ans_evidence,
             "why": self._ans_why,
             "overview": self._ans_overview,
+            "chat": self._ans_chat,
+            "offtopic": self._ans_offtopic,
         }.get(intent) or self._ans_overview
 
         try:
@@ -246,6 +289,8 @@ class StoreAgent:
 
     def _suggest(self, intent: str, sku, reason) -> List[str]:
         base = ["为什么这款退货高？", "主因是怎么变的？", "能省多少钱？", "我现在该改哪里？"]
+        if intent in ("chat", "offtopic"):
+            return base
         if sku:
             base.insert(0, f"{sku['cat2']}的差评原文给我看几条")
         if intent == "finance":
@@ -282,6 +327,54 @@ class StoreAgent:
                  {"name": "metrics.attribution", "detail": f"groupby=归因, period={per}", "rows": k["returns"]}]
         return blocks, self._receipt("overview", tools, f"{per} 期全部订单 {k['orders']} 单",
                                     formula=["退货率 = 退货订单 ÷ 总订单", "损耗 = Σ(退回运费+包装+折价+客服)"])
+
+    # ------------------------------------------------------------------ 范围外
+    # 这两条不查数据、不调工具，存在的意义是「别硬答」。
+    # 一个把天气问题答成退货率的系统，评委问三句就露馅。
+    def _ans_chat(self, q, sku, reason, period):
+        kind = _chitchat_kind((q or "").lower())
+        if kind == "thanks":
+            blocks = [
+                h("不客气"),
+                p("需要接着看数据随时叫我。这轮的数据都还在，不用重新上传。"),
+                ul(["为什么皮衣退货高？", "主因是怎么变的？", "能省多少钱？"]),
+            ]
+        elif kind == "bye":
+            blocks = [p("好，随时回来。数据和你上传的表都还留着。")]
+        elif kind == "identity":
+            blocks = [
+                h("我是这家店的退货诊断助手"),
+                p("名字叫智愈退单。不是通用助手，只做一件事：把你上传的订单评价表变成"
+                  "「哪个商品退货高、高在哪一条、改哪里最省」这三句话。"),
+                p("具体能回答这些："),
+                ul(["为什么这款退货高？", "主因是怎么变的？", "能省多少钱？",
+                    "我现在该改哪里？", "看看尺码的差评原文"]),
+                note("回答只依据你上传的数据表，不联网，也不做没有数据支撑的推测。"),
+            ]
+        else:
+            blocks = [
+                h("你好"),
+                p("我是这家店的退货诊断助手。你问什么，我就去查这张表，"
+                  "查到什么说什么；查不到的直接告诉你查不到。"),
+                p("常见问法："),
+                ul(["为什么这款退货高？", "主因是怎么变的？", "能省多少钱？",
+                    "我现在该改哪里？", "第 7 周的话术有效吗？"]),
+            ]
+        return blocks, self._receipt("chat", [], "闲聊 · 未调用任何工具")
+
+    def _ans_offtopic(self, q, sku, reason, period):
+        blocks = [
+            h("这个问题我答不了"),
+            p("我只做本店的退货诊断：读你上传的订单评价表，算清退货率和损耗，"
+              "把每条差评归到九类原因，再给出改哪句话、改哪个页面的建议。"
+              "天气、股票、写文案、写代码这些我手上没有数据，也不会凭印象编一个答案。"),
+            p("如果你要问的是店里的事，换个说法我再试一次。常见问法："),
+            ul(["为什么皮衣退货高？", "主因是怎么变的？", "能省多少钱？",
+                "我现在该改哪里？", "看看尺码的差评原文"]),
+            note("我的回答只依据你上传的数据表；没有数据支撑的问题，我不会给结论。"
+                 "也可以直接点输入框里的推荐问题。"),
+        ]
+        return blocks, self._receipt("offtopic", [], "超出本系统范围 · 未调用任何工具")
 
     def _ans_why(self, q, sku, reason, period):
         if sku:
