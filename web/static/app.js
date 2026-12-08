@@ -430,9 +430,8 @@
             } else if (j.type === "block") {
               if (first) { cur.remove(); first = false; }
               var node = renderBlock(j.block);
-              // 数据是一次性到齐的，错峰只做在动画上：观感仍是逐条吐出，
-              // 但不再为「打字机效果」多花一秒钟网络时间。
-              node.style.animationDelay = Math.min(j.index || 0, 12) * 32 + "ms";
+              // 节奏由后端控（块间 40 ms），这里不再二次错峰，否则两段延迟会叠起来
+              node.style.animationDelay = "0ms";
               wrap.body.appendChild(node);
               scrollBottom();
             } else if (j.type === "error") {
@@ -691,7 +690,7 @@
     });
     $("#input").addEventListener("input", function () {
       this.style.height = "auto";
-      this.style.height = Math.min(120, this.scrollHeight) + "px";
+      this.style.height = Math.min(168, this.scrollHeight) + "px";
     });
 
     $("#uploadBtn").addEventListener("click", function () { $("#fileInput").click(); });
@@ -708,8 +707,8 @@
         S.view = b.dataset.view;
         var isFin = S.view === "fin";
         $("#chat").hidden = isFin;
-        $("#composer").hidden = isFin;
         $("#finView").hidden = !isFin;
+        // 输入框在任何视图下都留在原位，换页不换位置，也不夺走提问能力
         $("#stageTitle").textContent = isFin ? "利润修复测算" : "退货诊断对话";
         if (isFin) loadFinance();
       });

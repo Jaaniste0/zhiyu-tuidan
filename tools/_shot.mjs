@@ -114,6 +114,22 @@ async function main() {
     await ev(`document.querySelector(".rail-btn[data-view='fin']").click()`, 1400);
   }
 
+  if (scenario === "pin") {
+    // 验证输入框固定：滚到对话底部再截图，输入框位置不应变化
+    await ev(`(async () => {
+      const i = document.getElementById('input');
+      i.value = '为什么皮衣退货高？';
+      document.getElementById('sendBtn').click();
+      return 1;
+    })()`, 2600);
+    await ev(`(() => {
+      const c = document.getElementById('chat');
+      c.scrollTop = c.scrollHeight;
+      const r = document.getElementById('composer').getBoundingClientRect();
+      return 'composerTop=' + Math.round(r.top) + ' bottom=' + Math.round(r.bottom) + ' vh=' + window.innerHeight;
+    })()`, 700);
+  }
+
   if (scenario === "finchart") {
     await ev(`document.querySelector(".rail-btn[data-view='fin']").click()`, 1600);
     await ev(`(() => {

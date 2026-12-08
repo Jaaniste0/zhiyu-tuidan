@@ -446,6 +446,7 @@ button { cursor: pointer; border: none; background: none; }
 
 .stage {
   min-width: 0;
+  min-height: 0;
   display: flex;
   flex-direction: column;
   background: var(--paper);
@@ -486,11 +487,15 @@ button { cursor: pointer; border: none; background: none; }
 
 /* ---------------------------------------------------------------- 对话 */
 .chat {
-  flex: 1;
+  flex: 1 1 auto;
+  min-height: 0;
   overflow-y: auto;
-  padding: 6px 26px 28px;
+  overscroll-behavior: contain;
+  padding: 6px 26px 20px;
   scroll-behavior: smooth;
 }
+
+.chat > * { max-width: 820px; margin-left: auto; margin-right: auto; }
 
 .turn { margin-bottom: 26px; }
 
@@ -524,7 +529,7 @@ button { cursor: pointer; border: none; background: none; }
   margin-top: 2px;
 }
 
-.msg-body { min-width: 0; max-width: 764px; }
+.msg-body { min-width: 0; max-width: 820px; }
 
 .msg-body > .blk:first-child { margin-top: 0; }
 
@@ -704,63 +709,108 @@ button { cursor: pointer; border: none; background: none; }
 
 @keyframes blink { 50% { opacity: 0; } }
 
-/* 输入区 */
+/* 输入区
+   固定在对话栏底部：.chat 自己滚，.composer 不动。
+   前提是 .chat 与 .stage 都要 min-height:0，否则 flex 子项会被内容撑高，
+   把输入框顶出视口——这就是「滚一滚输入框就跑下去」的成因。 */
 .composer {
+  flex: none;
   border-top: 1px solid var(--line);
-  padding: 12px 26px 16px;
-  background: linear-gradient(transparent, var(--paper) 30%);
+  padding: 14px 26px 12px;
+  background: var(--paper);
+  position: relative;
+  z-index: 3;
+}
+
+.composer-box {
+  max-width: 820px;
+  margin: 0 auto;
+  background: #fff;
+  border: 1px solid var(--line);
+  border-radius: 20px;
+  padding: 14px 14px 10px 18px;
+  box-shadow: 0 1px 2px rgba(31, 41, 51, .04), 0 10px 30px -20px rgba(31, 41, 51, .35);
+  transition: border-color .16s, box-shadow .16s;
+}
+
+.composer-box:focus-within {
+  border-color: var(--caramel);
+  box-shadow: 0 0 0 3px rgba(192, 133, 82, .13), 0 12px 32px -22px rgba(31, 41, 51, .4);
+}
+
+.composer-box textarea {
+  display: block;
+  width: 100%;
+  border: none;
+  outline: none;
+  resize: none;
+  background: transparent;
+  font: inherit;
+  font-size: 15.5px;
+  line-height: 1.72;
+  color: var(--ink);
+  min-height: 30px;
+  max-height: 168px;
+  padding: 0;
+}
+
+.composer-box textarea::placeholder { color: #a8b0b8; }
+
+.composer-bar {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  margin-top: 10px;
+  min-width: 0;
+}
+
+.composer-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin-left: auto;
+  flex: none;
 }
 
 .suggest {
   display: flex;
   gap: 7px;
-  flex-wrap: wrap;
-  margin-bottom: 10px;
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow-x: auto;
+  overflow-y: hidden;
+  padding-bottom: 2px;
+  scrollbar-width: none;
 }
 
+.suggest::-webkit-scrollbar { display: none; }
+
 .suggest button {
-  font-size: 12px;
+  flex: none;
+  font-size: 12.5px;
   color: var(--ink-2);
   border: 1px solid var(--line);
   background: #fff;
   border-radius: 999px;
-  padding: 4px 11px;
+  padding: 5px 12px;
+  white-space: nowrap;
   transition: border-color .16s, background .16s;
 }
 
 .suggest button:hover { border-color: var(--caramel); background: #fffdf8; }
 
-.input-wrap {
-  display: grid;
-  grid-template-columns: 1fr auto auto;
-  gap: 8px;
-  align-items: end;
-  background: #fff;
-  border: 1px solid var(--line);
-  border-radius: 13px;
-  padding: 7px 7px 7px 14px;
-  transition: border-color .16s, box-shadow .16s;
-}
-
-.input-wrap:focus-within {
-  border-color: var(--caramel);
-  box-shadow: 0 0 0 3px rgba(192, 133, 82, .13);
-}
-
-.input-wrap textarea {
-  border: none;
-  outline: none;
-  resize: none;
-  background: transparent;
-  max-height: 120px;
-  padding: 6px 0;
-  line-height: 1.6;
+.composer-hint {
+  max-width: 820px;
+  margin: 8px auto 0;
+  padding-left: 4px;
+  font-size: 11.5px;
+  color: var(--muted);
 }
 
 .icon-btn {
-  width: 34px;
-  height: 34px;
-  border-radius: 9px;
+  width: 38px;
+  height: 38px;
+  border-radius: 12px;
   display: grid;
   place-items: center;
   color: var(--muted);
@@ -773,9 +823,9 @@ button { cursor: pointer; border: none; background: none; }
 .send {
   background: var(--ink);
   color: #fff;
-  width: 34px;
-  height: 34px;
-  border-radius: 9px;
+  width: 38px;
+  height: 38px;
+  border-radius: 12px;
   display: grid;
   place-items: center;
 }
@@ -943,9 +993,11 @@ button { cursor: pointer; border: none; background: none; }
 
 /* ---------------------------------------------------------------- 财务页 */
 .fin {
-  flex: 1;
+  flex: 1 1 auto;
+  min-height: 0;
   overflow-y: auto;
-  padding: 6px 26px 40px;
+  overscroll-behavior: contain;
+  padding: 6px 26px 22px;
 }
 
 .fin-grid {

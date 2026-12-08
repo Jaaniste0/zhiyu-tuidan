@@ -326,6 +326,12 @@ def _sse(payload) -> str:
     return "data: " + json.dumps(payload, ensure_ascii=False) + "\n\n"
 
 
+# 块间留一点间隔，让回答是「一条条出来」而不是一次性糊上去。
+# 30-45 ms 是试出来的：再快就看不出是流式，再慢就变成等。
+# 首块不受影响——第一句永远是立即到的。
+STREAM_GAP = float(os.environ.get("STREAM_GAP_MS", "40")) / 1000.0
+
+
 class ChatResource(Resource):
     """
     SSE 流式回答。
@@ -363,8 +369,11 @@ class ChatResource(Resource):
                 return
             yield _sse({"type": "meta", "intent": res["intent"],
                         "receipt": res["receipt"], "suggest": res["suggest"]})
-            for i, b in enumerate(res["blocks"]):
+            blocks = res["blocks"]
+            for i, b in enumerate(blocks):
                 yield _sse({"type": "block", "index": i, "block": b})
+                if i + 1 < len(blocks) and STREAM_GAP > 0:
+                    time.sleep(STREAM_GAP)
             yield _sse({"type": "done", "elapsed_ms": res.get("elapsed_ms")})
             yield "data: [DONE]\n\n"
 

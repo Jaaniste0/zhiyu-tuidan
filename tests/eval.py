@@ -140,14 +140,21 @@ def main():
         ("第7周话术有效吗", "ab"),
         ("你的数据哪来的", "dataset"),
         ("你能做什么", "capability"),
+        # 命中 why 的词但没有商品/原因实体，应退到整体概览而不是抛异常
+        ("为什么退货这么多", "overview"),
+        ("退货率高吗", "overview"),
     ]
     ok = 0
     for q, want in cases:
-        got = ag.ask(q)["intent"]
+        try:
+            got = ag.ask(q)["intent"]
+        except Exception as e:  # noqa: BLE001
+            got = f"异常 {e.__class__.__name__}: {e}"
         flag = "OK " if got == want else "!! "
         ok += got == want
         print(f"  {flag}{q:<20} → {got}")
     print(f"  命中 {ok}/{len(cases)}")
+    assert ok == len(cases), "意图路由未全覆盖"
 
     print("\n全部检查通过。\n")
 

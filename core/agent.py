@@ -155,11 +155,14 @@ class StoreAgent:
         if not scores:
             return "overview", 0.3
         order = {name: i for i, (name, _, _) in enumerate(INTENTS)}
-        # why 与 advice / finance 同时命中时，看是否带了商品或原因实体
         best = sorted(scores.items(), key=lambda kv_: (-kv_[1], order.get(kv_[0], 99)))[0][0]
+        # 置信度先取，再决定是否改判——改判后的名字可能压根不在 scores 里
+        conf = round(scores[best], 2)
         if best == "why" and not (sku or reason):
-            best = "overview"
-        return best, round(scores[best], 2)
+            # 「为什么退货这么多」这种问法命中了 why 的词，却没落到具体商品或原因，
+            # 答不了单品归因，退到整体概览比硬答更诚实
+            best, conf = "overview", 0.35
+        return best, conf
 
     # ------------------------------------------------------------------ 数据切片
     def _scope(self, sku_id: Optional[str] = None, period: Optional[str] = None) -> pd.DataFrame:
@@ -221,9 +224,20 @@ class StoreAgent:
             "evidence": self._ans_evidence,
             "why": self._ans_why,
             "overview": self._ans_overview,
-        }[intent]
+        }.get(intent) or self._ans_overview
 
-        blocks, receipt = handler(q, sku, reason, period)
+        try:
+            blocks, receipt = handler(q, sku, reason, period)
+        except Exception as e:  # noqa: BLE001
+            # 任何一条没算出来，都不能把 Python 异常字符串甩给商家看。
+            # 退回一句能听懂的话，并把出错位置留在回执里，方便自己排查。
+            blocks = [
+                h("这条没能算出来"),
+                p("问题里的意图我没有把握准确识别，换个说法再问一次通常就好了。"
+                  "也可以直接点下面推荐的问题。"),
+                note(f"意图 {intent} · 处理异常 {e.__class__.__name__}: {e}"),
+            ]
+            receipt = self._receipt(intent, [], "降级回答 · 未产出结论")
         receipt["latency_ms"] = int((time.time() - t0) * 1000)
         receipt["intent_confidence"] = conf
         receipt["entities"] = {"sku": sku, "reason": reason}
