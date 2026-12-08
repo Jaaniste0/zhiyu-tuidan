@@ -451,6 +451,29 @@ html:not(.js) .pitch-more { opacity: 1; transform: none; }
 .pill.warn { background: #fdf1e4; color: #96612a; border-color: #f0dfc8; }
 .pill.ok { background: var(--teal-soft); color: #3d5a66; border-color: #d5e2e6; }
 
+/* 顶栏右侧原来挂着两个胶囊，一左一右都是圆角框，跟抽屉按钮、头像挤成一条
+   竖条色块带。改成一组无边框的读数：横向排开、竖线分隔，字还是那些字，
+   但视觉重量降下来了，顶栏只剩「品牌 · 店铺 · 读数 · 头像」四段。 */
+.meters {
+  display: flex;
+  align-items: center;
+  font-size: 12px;
+  color: var(--muted);
+  font-variant-numeric: tabular-nums;
+  min-width: 0;
+}
+
+.meter {
+  padding: 0 12px;
+  border-left: 1px solid var(--line-2);
+  white-space: nowrap;
+}
+
+.meter:first-child { border-left: none; padding-left: 0; }
+.meter:last-child { padding-right: 0; }
+.meter.warn { color: #96612a; }
+.meter.ok { color: #3d5a66; }
+
 .who {
   display: flex;
   align-items: center;
@@ -471,16 +494,18 @@ html:not(.js) .pitch-more { opacity: 1; transform: none; }
 }
 
 /* 三栏的比例：左右两侧都是「辅助」，宽度要接近；中间是干活的地方，必须最大。
-   原来是 218 / 396，右边快有左边两倍，看着像右侧才是主体。 */
+   原来是 218 / 396，右边快有左边两倍，看着像右侧才是主体。
+   再收一档到 272 / 312：两侧功能一个没少，但中间从 ~700 涨到 ~790，
+   每段回答的折行变少，整体就不显得挤了。 */
 .body {
   display: grid;
-  grid-template-columns: 300px 1fr 344px;
+  grid-template-columns: 272px 1fr 312px;
   min-height: 0;
   overflow: hidden;
   transition: grid-template-columns .26s cubic-bezier(.4, 0, .2, 1);
 }
 
-.body.drawer-closed { grid-template-columns: 300px 1fr 0px; }
+.body.drawer-closed { grid-template-columns: 272px 1fr 0px; }
 
 .rail {
   border-right: 1px solid var(--line);
@@ -513,7 +538,32 @@ html:not(.js) .pitch-more { opacity: 1; transform: none; }
 .rail-btn[disabled] { opacity: .38; cursor: not-allowed; }
 
 .rail-spacer { flex: 1; min-height: 8px; }
-.rail-nav { display: grid; grid-template-columns: 1fr 1fr; gap: 4px; }
+
+/* 底部四个入口原来是 2×2 的大方格（图标在上、字在下），四个圆角块拼在一起
+   像一块贴纸，占掉近 180px 高度还显得碎。改成单列横排：图标在左、字在右，
+   一行 32px，四个加起来 134px，读起来像导航而不是色块。 */
+.rail-nav {
+  display: grid;
+  grid-template-columns: 1fr;
+  gap: 2px;
+  padding-top: 6px;
+  border-top: 1px solid var(--line-2);
+}
+
+.rail-nav .rail-btn {
+  display: flex;
+  align-items: center;
+  justify-content: flex-start;
+  justify-items: unset;
+  gap: 9px;
+  width: 100%;
+  padding: 7px 10px;
+  border-radius: 9px;
+  font-size: 12.5px;
+  text-align: left;
+}
+
+.rail-nav .rail-btn svg { width: 16px; height: 16px; flex: none; }
 
 /* ------------------------------------------------------------------ 多任务 */
 .new-task {
@@ -629,6 +679,7 @@ html:not(.js) .pitch-more { opacity: 1; transform: none; }
   border: 1px solid var(--line);
   color: var(--ink-2);
   font-size: 12px;
+  white-space: nowrap;   /* 三栏收紧时「新对话」会被压成「新对\n话」 */
   transition: all .16s;
 }
 .new-chat:hover { border-color: var(--accent); color: var(--accent); background: var(--card); }
@@ -646,7 +697,7 @@ html:not(.js) .pitch-more { opacity: 1; transform: none; }
   display: flex;
   align-items: center;
   gap: 12px;
-  padding: 14px 26px 10px;
+  padding: 16px 30px 12px;
 }
 
 /* 标题栏里最容易被压坏的是文字：flex 空间不够时标题和副标题会自己折行，
@@ -699,7 +750,7 @@ html:not(.js) .pitch-more { opacity: 1; transform: none; }
   min-height: 0;
   overflow-y: auto;
   overscroll-behavior: contain;
-  padding: 6px 26px 20px;
+  padding: 8px 30px 24px;
   scroll-behavior: smooth;
 }
 
@@ -1080,7 +1131,7 @@ html:not(.js) .pitch-more { opacity: 1; transform: none; }
 .composer {
   flex: none;
   border-top: 1px solid var(--line);
-  padding: 14px 26px 12px;
+  padding: 16px 30px 14px;
   background: var(--paper);
   position: relative;
   z-index: 3;
@@ -1227,11 +1278,13 @@ html:not(.js) .pitch-more { opacity: 1; transform: none; }
 
 /* 六个页签不能被挤成竖排。栏一窄（三栏收紧时）文字就会折行，
    折出来的「看\n板」比换个位置难看十倍，所以这里锁 nowrap，
-   实在放不下就横向滚——滚条本身不显示，不影响观感。 */
+   实在放不下就横向滚——滚条本身不显示，不影响观感。
+   栏宽收到 312 之后，「员工」正好被切掉半个，所以字号和左右内边距各收一档，
+   六个页签在 312 里正好排满，不用靠横向滚兜底。 */
 .tabs {
   display: flex;
-  gap: 2px;
-  padding: 0 10px;
+  gap: 0;
+  padding: 0 9px;
   flex: none;
   overflow-x: auto;
   scrollbar-width: none;
@@ -1239,8 +1292,8 @@ html:not(.js) .pitch-more { opacity: 1; transform: none; }
 .tabs::-webkit-scrollbar { display: none; }
 
 .tabs button {
-  padding: 6px 9px;
-  font-size: 12.5px;
+  padding: 7px 7px;
+  font-size: 12px;
   color: var(--muted);
   border-bottom: 2px solid transparent;
   margin-bottom: -1px;
@@ -1255,7 +1308,7 @@ html:not(.js) .pitch-more { opacity: 1; transform: none; }
   min-height: 0;
   overflow-y: auto;
   overscroll-behavior: contain;
-  padding: 12px 14px 24px;
+  padding: 14px 15px 28px;
   border-top: 1px solid var(--line);
   scrollbar-gutter: stable;
 }
@@ -1298,8 +1351,8 @@ html:not(.js) .pitch-more { opacity: 1; transform: none; }
   background: #fff;
   border: 1px solid var(--line);
   border-radius: 12px;
-  padding: 13px 14px;
-  margin-bottom: 11px;
+  padding: 14px 15px;
+  margin-bottom: 13px;
 }
 
 .dcard h4 {
@@ -1410,7 +1463,7 @@ html:not(.js) .pitch-more { opacity: 1; transform: none; }
   min-height: 0;
   overflow-y: auto;
   overscroll-behavior: contain;
-  padding: 6px 26px 22px;
+  padding: 8px 30px 24px;
 }
 
 .fin-grid {
@@ -1623,9 +1676,30 @@ input[type="range"]::-webkit-slider-thumb {
 .modal img { width: 100%; border-radius: 10px; border: 1px solid var(--line); }
 .modal-foot { display: flex; justify-content: flex-end; gap: 9px; margin-top: 14px; }
 
+@media (max-width: 1420px) {
+  /* 中间区少于 809px 时，标题 + 口径 + 五个周期 + 新对话塞不进一行。
+     硬塞的结果是周期条被压成横向滚动，最后两个按钮露出半个「第」字，
+     比换行难看。809 这个数是实测的：标题 96 + 口径 158 + 周期 383 + 新建 76 + 间距 84。
+     折成两行时用显式栅格，否则「新对话」会被挤到第二行最左边，右边空一大块：
+       上排  标题          口径
+       下排  周期条        新对话 */
+  .stage-head {
+    display: grid;
+    grid-template-columns: auto 1fr auto;
+    column-gap: 12px;
+    row-gap: 10px;
+    align-items: center;
+  }
+  .stage-head h2 { grid-column: 1; grid-row: 1; }
+  .stage-head .sub { grid-column: 2 / 4; grid-row: 1; }
+  .stage-head .spacer { display: none; }
+  .stage-head .seg { grid-column: 1 / 3; grid-row: 2; justify-self: start; max-width: 100%; }
+  .stage-head .new-chat { grid-column: 3; grid-row: 2; justify-self: end; }
+}
+
 @media (max-width: 1180px) {
-  .body { grid-template-columns: 240px 1fr 300px; }
-  .body.drawer-closed { grid-template-columns: 240px 1fr 0px; }
+  .body { grid-template-columns: 236px 1fr 288px; }
+  .body.drawer-closed { grid-template-columns: 236px 1fr 0px; }
   .fin-grid { grid-template-columns: 1fr; }
 }
 

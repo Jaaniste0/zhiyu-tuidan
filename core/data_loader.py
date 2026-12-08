@@ -12,6 +12,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import io
 import os
 from typing import Dict, List, Optional, Tuple
@@ -247,8 +248,30 @@ def build_dataset(source=None, filename: str = "reviews_demo.csv") -> dict:
         "low_conf": int(((df["置信度"] > 0) & (df["置信度"] < 0.5)).sum()),
         "mixed": int(sum(1 for m in df["混因"] if m)),
         "notes": notes,
+        # 数据指纹：同一份导出重新导入应当得到同一个值，用来核对「跑的是不是同一份数据」
+        "fingerprint": _fingerprint(df),
     }
     return {"df": df, "report": report, "source_label": label}
+
+
+def _fingerprint(df: pd.DataFrame) -> str:
+    """把「哪些单、哪个周期、什么原因、退没退」压成一个 12 位摘要。
+
+    用途只有一个：证明「同一份数据」跑出来的是同一个结果。
+    同样的导出重新导入，指纹必须一致——所以这里先按列排序再算，
+    导出时行序被打乱也不影响；只取与结论有关的几列，
+    平台多塞一个无关字段也不会让指纹漂移。
+    """
+    cols = [c for c in ("order_id", "sku_id", "period", "coarse_reason", "is_return")
+            if c in df.columns]
+    if not cols:
+        return ""
+    view = df[cols].astype(str).sort_values(by=cols, kind="mergesort")
+    h = hashlib.sha256()
+    for row in view.itertuples(index=False, name=None):
+        h.update("\x1f".join(row).encode("utf-8"))
+        h.update(b"\x1e")
+    return h.hexdigest()[:12]
 
 
 def distinct_products(df: pd.DataFrame) -> List[dict]:

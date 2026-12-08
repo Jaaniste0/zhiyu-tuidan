@@ -14,8 +14,10 @@
     <div class="mark"><span class="mark-dot"></span>智愈退单</div>
     <div class="shop" id="shopName">—</div>
     <div class="spacer"></div>
-    <span class="pill" id="dataPill">数据加载中</span>
-    <span class="pill ok" id="ragPill">检索索引</span>
+    <div class="meters">
+      <span class="meter" id="dataPill">数据加载中</span>
+      <span class="meter" id="ragPill">检索索引</span>
+    </div>
     <button class="icon-btn" id="drawerBtn" title="开合诊断回执栏" aria-label="开合诊断回执栏">
       <svg viewBox="0 0 24 24" fill="none" stroke="currentColor"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M15 4v16"/></svg>
     </button>
@@ -164,7 +166,9 @@
             </div>
           </div>
         </div>
-        <div class="composer-hint">Enter 发送 · Shift + Enter 换行 · 也可以直接上传订单评价表</div>
+        <!-- 这一行原来还写了「也可以直接上传订单评价表」，跟输入框右边的上传图标、
+             下面一排建议问法重复了三遍。留最短的一句就够。 -->
+        <div class="composer-hint">Enter 发送 · Shift + Enter 换行</div>
       </div>
 
     </main>

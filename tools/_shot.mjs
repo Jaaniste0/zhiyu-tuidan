@@ -264,12 +264,30 @@ async function main() {
     await ev(`document.querySelector(".rail-btn[data-view='fin']").click()`, 1400);
   }
 
+  // 量一遍登录后主界面的关键宽度：确认标题栏里每段到底占多少，
+  // 周期条是不是靠横向滚在硬撑（segScroll 的 scrollWidth > clientWidth 即为被裁）。
+  if (scenario === "measuremain") {
+    const r = await ev(`(() => {
+      const q = s => { const e = document.querySelector(s); if (!e) return null;
+        const b = e.getBoundingClientRect();
+        return [Math.round(b.left), Math.round(b.right), Math.round(b.width)]; };
+      const seg = document.querySelector('#segPeriod');
+      return { vw: window.innerWidth, body: q('.body'), rail: q('.rail'),
+               stage: q('.stage'), drawer: q('.drawer'), head: q('.stage-head'),
+               h2: q('.stage-head h2'), sub: q('#stageSub'), seg: q('#segPeriod'),
+               segScroll: seg ? [seg.scrollWidth, seg.clientWidth] : null,
+               newchat: q('#newChatBtn') };
+    })()`, 300);
+    console.log("MEASUREMAIN", JSON.stringify(r));
+  }
+
   // 看板页签（导出整改清单的落点）
-  if (scenario === "dash") {
+  if (scenario === "dash" || scenario === "datatab") {
+    const which = scenario === "datatab" ? "data" : "dash";
     await ev(`(() => {
       document.getElementById('body').classList.remove('drawer-closed');
       setTimeout(() => {
-        const b = document.querySelector("#tabs button[data-tab='dash']");
+        const b = document.querySelector("#tabs button[data-tab='${which}']");
         if (b) b.click();
       }, 150);
       return 1;

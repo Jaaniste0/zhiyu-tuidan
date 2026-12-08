@@ -54,7 +54,7 @@ python -m tests.eval     # 业务自检：归因准确率、检索一致性、�
 python -m pytest -q      # 接口自检：鉴权、权限矩阵、来源校验、上传守卫、错误兜底
 ```
 
-`tests/eval.py` 对着标注真值算指标，跑一遍约十几秒；`tests/test_api.py` 是 40 条接口用例，用临时 SQLite 跑，不碰 `data/staff.db` 里那三个演示账号。
+`tests/eval.py` 对着标注真值算指标，跑一遍约十几秒；`tests/test_api.py` 是 42 条接口用例，用临时 SQLite 跑，不碰 `data/staff.db` 里那三个演示账号。
 
 生产模式（可选）：
 
@@ -470,7 +470,7 @@ zhiyu-tuidan/
 ├─ tests/
 │  ├─ eval.py              业务自检：归因准确率 / 检索一致性 / 意图路由 / 润色闸门
 │  ├─ conftest.py          pytest 夹具：临时账号库、关掉润色层、隔离数据集
-│  └─ test_api.py          接口自检 40 条：鉴权、权限矩阵、来源校验、上传守卫、导出、图像、兜底
+│  └─ test_api.py          接口自检 42 条：鉴权、权限矩阵、来源校验、上传守卫、导出、图像、兜底
 ├─ requirements.txt        运行依赖（含 waitress）
 ├─ requirements-dev.txt    外加 pytest
 └─ pytest.ini

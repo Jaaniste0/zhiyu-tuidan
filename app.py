@@ -75,6 +75,13 @@ app.config.update(
     PERMANENT_SESSION_LIFETIME=timedelta(hours=settings.SESSION_HOURS),
 )
 
+# 本地开发时改了模板不用重启：默认只有 debug 模式才自动重载模板，
+# 而这里跑的是普通模式，改一行 HTML 要重启一次太拖节奏。
+# 生产（ZY_ENV=prod）保持默认关闭——编译后的模板省掉每次的解析开销。
+if not settings.IS_PROD:
+    app.config["TEMPLATES_AUTO_RELOAD"] = True
+    app.config["SEND_FILE_MAX_AGE_DEFAULT"] = 0
+
 api = Api(app)
 
 # 请求日志（含 X-Request-Id）与安全头/来源校验。放在路由注册之前，

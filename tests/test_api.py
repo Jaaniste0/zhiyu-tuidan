@@ -226,6 +226,32 @@ def test_upload_accepts_csv(owner, _demo_dataset_restored):
     assert data["brief"]
 
 
+def test_fingerprint_is_stable(owner, _demo_dataset_restored):
+    """可复现不该只是一句话：同一份导出导入两次，数据指纹必须一模一样。
+    连行序不同的同内容导出，指纹也应当相同——否则「重跑一遍对一下」
+    这件事根本做不了，4-2 的「分析过程可复现」就没有凭据。"""
+    a = _upload(owner, "shop.csv", DEMO_CSV.encode("utf-8")).get_json()["data"]
+    fa = a["report"]["fingerprint"]
+    assert fa and len(fa) == 12
+
+    b = _upload(owner, "shop.csv", DEMO_CSV.encode("utf-8")).get_json()["data"]
+    assert b["report"]["fingerprint"] == fa
+
+    # 同样的内容，把数据行倒过来再导一次
+    lines = DEMO_CSV.rstrip("\n").splitlines()
+    flipped = "\n".join([lines[0]] + list(reversed(lines[1:]))) + "\n"
+    c = _upload(owner, "shop_flipped.csv", flipped.encode("utf-8")).get_json()["data"]
+    assert c["report"]["fingerprint"] == fa
+
+
+def test_state_exposes_fingerprint(owner, _demo_dataset_restored):
+    """/api/state 要把指纹带出来，前端「可复现核验」卡片才有东西显示。"""
+    r = owner.get("/api/state")
+    assert r.status_code == 200
+    fp = r.get_json()["data"]["report"]["fingerprint"]
+    assert fp and len(fp) == 12
+
+
 def test_upload_missing_required_column(owner):
     r = _upload(owner, "bad.csv", "订单编号,金额\nA1,10\n".encode("utf-8"))
     assert r.status_code == 400
