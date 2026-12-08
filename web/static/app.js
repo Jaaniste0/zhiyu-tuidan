@@ -351,12 +351,25 @@
         });
         break;
       case "table":
-        d = el("table", "tbl");
-        var th = "<thead><tr>" + b.v.head.map(function (h2) { return "<th>" + esc(h2) + "</th>"; }).join("") + "</tr></thead>";
-        var tb = "<tbody>" + b.v.rows.map(function (r) {
-          return "<tr>" + r.map(function (c) { return "<td>" + esc(c) + "</td>"; }).join("") + "</tr>";
-        }).join("") + "</tbody>";
-        d.innerHTML = th + tb;
+        // 用 grid 行而不是 <table>：<tr> 上不能做 transform，
+        // 想要「悬停玻璃底 + 轻微放大」就必须让每行是一个普通盒子。
+        var items = b.v.items || null;
+        var cols = "1.45fr" + " 1fr".repeat(Math.max(0, b.v.head.length - 1));
+        d = el("div", "tbl" + (items ? " tbl-clickable" : ""));
+        d.style.setProperty("--cols", cols);
+        var head = el("div", "tbl-h");
+        b.v.head.forEach(function (h2) { head.appendChild(el("div", "tc", esc(h2))); });
+        d.appendChild(head);
+        b.v.rows.forEach(function (r, ri) {
+          var rowEl = el("div", "tbl-r");
+          r.forEach(function (c) { rowEl.appendChild(el("div", "tc", esc(c))); });
+          if (items && items[ri]) {
+            rowEl.dataset.i = ri;
+            rowEl.appendChild(el("span", "tbl-more", "›"));
+            rowEl.addEventListener("click", function () { openDetail(items[ri], rowEl); });
+          }
+          d.appendChild(rowEl);
+        });
         break;
       default:
         d = el("div", "blk p", esc(b.v || ""));
@@ -546,6 +559,40 @@
   function tabTo(name) {
     $$("#tabs button").forEach(function (b) { b.classList.toggle("on", b.dataset.tab === name); });
     $$(".panel").forEach(function (p) { p.classList.toggle("on", p.id === "p-" + name); });
+  }
+
+  /* 点表格某一行 → 右侧回执栏展开这一条的来龙去脉 */
+  function openDetail(item, rowEl) {
+    $$(".tbl-r.sel").forEach(function (x) { x.classList.remove("sel"); });
+    if (rowEl) rowEl.classList.add("sel");
+    var box = $("#p-detail");
+    box.innerHTML = "<div class='empty'>正在取这一条…</div>";
+    openDrawer("detail");
+    var body = document.querySelector(".drawer-body");
+    if (body) body.scrollTop = 0;
+    fetch("/api/detail", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        kind: item.kind, code: item.code,
+        subtype: item.subtype || "", period: S.period
+      })
+    }).then(function (r) { return r.json(); }).then(function (j) {
+      box.innerHTML = "";
+      if (!j.ok) {
+        box.appendChild(el("div", "empty", esc(j.error || "取不到这一条。")));
+        return;
+      }
+      var head = el("div", "dcard");
+      head.appendChild(el("h4", null, "<span>" + esc(j.data.title) + "</span><span>详情</span>"));
+      head.appendChild(el("div", "note", "与对话同一套计算，数字与表格一致。"));
+      box.appendChild(head);
+      (j.data.blocks || []).forEach(function (b) { box.appendChild(renderBlock(b)); });
+      var b2 = document.querySelector(".drawer-body");
+      if (b2) b2.scrollTop = 0;
+    }).catch(function () {
+      box.innerHTML = "<div class='empty'>取详情失败，稍后再点一次。</div>";
+    });
   }
 
   /* ---------------------------------------------------------------- 财务 */

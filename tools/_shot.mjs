@@ -114,6 +114,35 @@ async function main() {
     await ev(`document.querySelector(".rail-btn[data-view='fin']").click()`, 1400);
   }
 
+  if (scenario === "hover" || scenario === "detail") {
+    await ev(`(() => {
+      const i = document.getElementById('input');
+      i.value = '主因是怎么变的？';
+      document.getElementById('sendBtn').click();
+      return 1;
+    })()`, 2800);
+    // 用 CDP 强制 :hover，比挪鼠标定位更可靠（不依赖坐标与滚动位置）
+    await S("DOM.enable");
+    await S("CSS.enable");
+    const { root } = await S("DOM.getDocument", { depth: -1 });
+    const rowSel = scenario === "hover"
+      ? ".tbl-clickable .tbl-r:nth-child(3)"
+      : ".tbl-clickable .tbl-r:nth-child(5)";
+    const { nodeId } = await S("DOM.querySelector", { nodeId: root.nodeId, selector: rowSel });
+    if (nodeId) {
+      await S("CSS.forcePseudoState", { nodeId, forcedPseudoClasses: ["hover"] });
+    }
+    if (scenario === "detail") {
+      await ev(`(() => {
+        const rows = document.querySelectorAll('.tbl-clickable .tbl-r');
+        (rows[2] || rows[0]).click();
+        return 1;
+      })()`, 1100);
+    } else {
+      await sleep(500);
+    }
+  }
+
   if (scenario === "offtopic") {
     await ev(`(() => {
       const i = document.getElementById('input');

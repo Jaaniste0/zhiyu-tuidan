@@ -385,6 +385,29 @@ class ChatResource(Resource):
         return resp
 
 
+# --------------------------------------------------------------------- 行级详情
+class DetailResource(Resource):
+    """
+    点回答里表格的某一行，右侧回执栏展开这一条的来龙去脉。
+    与对话走同一套计算函数，数字不会出现两套口径。
+    """
+
+    def post(self):
+        if not _user():
+            return err("未登录", 401)
+        STATE.ensure()
+        body = request.get_json(silent=True) or {}
+        kind = body.get("kind") or "reason"
+        code = body.get("code") or ""
+        subtype = body.get("subtype") or ""
+        period = body.get("period") or STATE.agent.current
+        if period not in STATE.agent.periods:
+            period = STATE.agent.current
+        data = STATE.memo(("detail", kind, code, subtype, period),
+                          lambda: STATE.agent.detail(kind, code, subtype, period))
+        return ok(data)
+
+
 # --------------------------------------------------------------------- 数据集
 class UploadResource(Resource):
     def post(self):
@@ -645,6 +668,7 @@ api.add_resource(MeResource, "/api/me")
 api.add_resource(StateResource, "/api/state")
 api.add_resource(PeriodResource, "/api/period/<string:name>")
 api.add_resource(ChatResource, "/api/chat")
+api.add_resource(DetailResource, "/api/detail")
 api.add_resource(UploadResource, "/api/dataset/upload")
 api.add_resource(ResetResource, "/api/dataset/reset")
 api.add_resource(SampleResource, "/api/dataset/sample")

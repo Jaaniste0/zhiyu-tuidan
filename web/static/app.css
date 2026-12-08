@@ -634,33 +634,120 @@ button { cursor: pointer; border: none; background: none; }
 .chip[data-tone="slate"] .v { color: var(--ink); }
 .chip[data-tone="caramel"] .v { color: var(--caramel); }
 
+/* 表格用 grid 行实现，不用 <table>。
+   原因很实际：<tr> 上不能做 transform，想让「这一行」放大就必须是普通盒子。 */
 .tbl {
-  width: 100%;
-  border-collapse: collapse;
   margin: 10px 0;
   font-size: 13px;
   font-variant-numeric: tabular-nums;
+  position: relative;
 }
 
-.tbl th {
-  text-align: left;
+.tbl-h,
+.tbl-r {
+  display: grid;
+  grid-template-columns: var(--cols, 1.45fr 1fr 1fr 1fr);
+  align-items: center;
+}
+
+.tbl-h { border-bottom: 1px solid var(--line); }
+
+.tbl-h .tc {
   font-weight: 500;
   font-size: 11.5px;
   letter-spacing: .06em;
   color: var(--muted);
   padding: 6px 10px;
-  border-bottom: 1px solid var(--line);
   white-space: nowrap;
 }
 
-.tbl td {
-  padding: 7px 10px;
-  border-bottom: 1px solid var(--line-2);
-  color: var(--ink-2);
+.tbl-r {
+  position: relative;
+  border-radius: 9px;
+  transition: transform .2s cubic-bezier(.2, .7, .3, 1),
+              background .2s ease, box-shadow .2s ease;
 }
 
-.tbl tr:last-child td { border-bottom: none; }
-.tbl td:first-child { color: var(--ink); }
+.tbl-r .tc {
+  padding: 7px 10px;
+  color: var(--ink-2);
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.tbl-r .tc:first-child { color: var(--ink); }
+
+/* 可点行：玻璃底 + 轻微放大 */
+.tbl-clickable .tbl-r { cursor: pointer; }
+
+.tbl-clickable::before {
+  content: "";
+  position: absolute;
+  inset: -4px -12px;
+  border-radius: 14px;
+  pointer-events: none;
+  opacity: 0;
+  transition: opacity .28s ease;
+  background:
+    radial-gradient(120% 130% at 0% 0%, rgba(192, 133, 82, .12), transparent 62%),
+    radial-gradient(120% 130% at 100% 100%, rgba(79, 109, 122, .12), transparent 62%);
+}
+
+.tbl-clickable:hover::before { opacity: 1; }
+
+.tbl-clickable .tbl-r:hover {
+  z-index: 2;
+  background: rgba(255, 255, 255, .88);
+  -webkit-backdrop-filter: blur(16px) saturate(1.8);
+  backdrop-filter: blur(16px) saturate(1.8);
+  transform: scale(1.025);
+  box-shadow: 0 14px 30px -18px rgba(31, 41, 51, .55),
+              0 0 0 1px rgba(192, 133, 82, .28),
+              inset 0 1px 0 rgba(255, 255, 255, 1);
+}
+
+.tbl-clickable .tbl-r.sel {
+  background: rgba(255, 255, 255, .95);
+  box-shadow: 0 8px 22px -18px rgba(31, 41, 51, .5),
+              inset 0 0 0 1px rgba(192, 133, 82, .55);
+}
+
+.tbl-clickable .tbl-r.sel::after {
+  content: "";
+  position: absolute;
+  left: 2px;
+  top: 7px;
+  bottom: 7px;
+  width: 2.5px;
+  border-radius: 2px;
+  background: var(--caramel);
+}
+
+.tbl-r .tc:last-of-type { padding-right: 22px; }
+
+.tbl-more {
+  position: absolute;
+  right: 6px;
+  top: 50%;
+  transform: translateY(-50%) translateX(-2px);
+  font-size: 16px;
+  line-height: 1;
+  color: var(--caramel);
+  opacity: .32;
+  transition: opacity .18s ease, transform .18s ease;
+}
+
+.tbl-clickable .tbl-r:hover .tbl-more,
+.tbl-clickable .tbl-r.sel .tbl-more {
+  opacity: 1;
+  transform: translateY(-50%) translateX(0);
+}
+
+/* 详情面板在 396px 的窄栏里，块间距和字号收一档 */
+#p-detail .blk.h { font-size: 13.5px; margin: 14px 0 6px; }
+#p-detail .blk.p { font-size: 12.8px; }
+#p-detail .blk.note { font-size: 11.8px; }
+#p-detail .quote .q { font-size: 12.6px; }
 
 .blk.quote {
   background: #fff;

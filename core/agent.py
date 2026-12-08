@@ -51,8 +51,16 @@ def chips(items: List[Tuple[str, str, str]]) -> dict:
     return {"t": "chips", "v": [{"k": k, "v": v, "tone": t} for k, v, t in items]}
 
 
-def table(head: List[str], rows: List[List[str]]) -> dict:
-    return {"t": "table", "v": {"head": head, "rows": rows}}
+def table(head: List[str], rows: List[List[str]],
+          items: Optional[List[dict]] = None) -> dict:
+    """
+    items 与 rows 一一对应，是这一行「点开看什么」的坐标，
+    前端据此在右侧回执栏拉详情。没有 items 的表就是只读表。
+    """
+    v = {"head": head, "rows": rows}
+    if items:
+        v["items"] = items
+    return {"t": "table", "v": v}
 
 
 def note(v: str) -> dict:
@@ -297,6 +305,105 @@ class StoreAgent:
             base = ["利润率能提升多少？", "话术改造怎么落地？", "回本要多久？"]
         return base[:4]
 
+    # ------------------------------------------------------------------ 行级详情
+    def detail(self, kind: str, code: str = "", subtype: str = "",
+               period: Optional[str] = None) -> dict:
+        """
+        点表格某一行时，右侧回执栏拉的东西。
+
+        和对话回答同源：同一份 metrics / 同一次检索 / 同一个建议库，
+        所以点开看到的数字一定和表格里的对得上，不存在两套口径。
+        """
+        per = period or self.current
+        if kind == "subtype":
+            return self._detail_subtype(code, subtype, per)
+        return self._detail_reason(code, per)
+
+    def _detail_reason(self, code: str, per: str) -> dict:
+        row = next((r for r in metrics.attribution(self.df, per) if r["code"] == code), None)
+        name = classifier.REASON_DEFS.get(code, {}).get("name", code)
+        if not row:
+            return {"title": name, "blocks": [p(f"{per} 期没有归到「{name}」的退货单。")]}
+
+        base = next((r for r in metrics.attribution(self.df, self.baseline)
+                     if r["code"] == code), None)
+        delta = f"{row['share'] - base['share']:+.1f} pt" if base else "—"
+
+        blocks = [
+            h(f"{name} · {per} 期"),
+            chips([
+                ("退货单", f"{row['count']} 单", "slate"),
+                ("占退货总数", PCT(row["share"]), "amber"),
+                ("损耗", MONEY(row["loss"]), "rose"),
+                ("平均置信度", f"{row['avg_conf']:.2f}", "teal"),
+            ]),
+            p(f"相对基线 {self.baseline} 期占比 {PCT(base['share']) if base else '—'}，"
+              f"变化 {delta}。"),
+        ]
+
+        subs = metrics.subtype_split(self.df, per, label=code)[:4]
+        if subs:
+            blocks.append(h("拆到子维度"))
+            blocks.append(table(
+                ["子维度", "单数", "占该原因比"],
+                [[x["subtype"], str(x["count"]), PCT(x["share_in_label"])] for x in subs],
+            ))
+
+        hits = self.rag.search(f"{name} 差评 原因", topk=3, period=per, label=code) if self.rag else []
+        if hits:
+            blocks.append(h("买家原话（混合检索召回）"))
+            for hh in hits[:3]:
+                blocks.append(quote(hh["review"], f"置信度 {hh['confidence']:.2f} · "
+                                                  f"BM25 {hh['channels']['bm25']:.3f} · "
+                                                  f"向量 {hh['channels']['dense']:.3f}"))
+
+        ad = advice_mod.for_reason(code, self.ab, subs[0] if subs else None)
+        blocks.append(h("整改动作"))
+        blocks.append(p(ad["title"]))
+        blocks.append(ul([f"{a['act']}（{a['where']}）" for a in ad["actions"][:3]]))
+        blocks.append(quote(ad["actions"][0]["script"], "可直接念的话术"))
+        eff = ad.get("effect") or {}
+        if eff.get("basis") == "measured":
+            blocks.append(note(f"效果依据（实测）：{eff.get('note')}"))
+        else:
+            blocks.append(note("效果依据：该类未做过对照实验，不给预估数字，标「待验证」。"))
+        blocks.append(note(f"落地成本：{ad['cost']} · 责任人：{ad['owner']}"))
+        return {"title": f"{name} · {per}", "blocks": blocks,
+                "meta": {"kind": "reason", "code": code, "period": per}}
+
+    def _detail_subtype(self, code: str, subtype: str, per: str) -> dict:
+        name = classifier.REASON_DEFS.get(code, {}).get("name", code)
+        scope = self.df[(self.df["period"] == per) & self.df["is_return"]
+                        & (self.df["归因"] == code) & (self.df["归因子类"] == subtype)]
+        if scope.empty:
+            return {"title": f"{name} · {subtype}",
+                    "blocks": [p(f"{per} 期没有落在这个子维度的退货单。")]}
+
+        loss = float(scope["单均损耗"].sum())
+        blocks = [
+            h(f"{subtype}"),
+            p(f"归属主因：{name} · {per} 期"),
+            chips([
+                ("单数", f"{len(scope)} 单", "amber"),
+                ("单均损耗", f"{loss / len(scope):.1f} 元", "slate"),
+                ("损耗合计", MONEY(loss), "rose"),
+                ("平均置信度", f"{scope['置信度'].mean():.2f}", "teal"),
+            ]),
+        ]
+        top = scope.nlargest(3, "置信度")
+        blocks.append(h("这几单的原话"))
+        for _, r in top.iterrows():
+            blocks.append(quote(str(r["review"]), f"{r['product_name']} · 置信度 {r['置信度']:.2f}"))
+        blocks.append(h("画像"))
+        blocks.append(kv([
+            ("涉及商品", f"{scope['sku_id'].nunique()} 个 SKU"),
+            ("主要商品", str(scope["product_name"].value_counts().index[0])),
+            ("物流商", str(scope["vendor"].value_counts().index[0]) if scope["vendor"].any() else "—"),
+            ("带图比例", PCT(float(scope["has_image"].astype(str).isin(["是", "1", "True"]).mean() * 100))),
+        ]))
+        return {"title": f"{subtype}", "blocks": blocks,
+                "meta": {"kind": "subtype", "code": code, "subtype": subtype, "period": per}}
+
     # ------------------------------------------------------------------ 各意图
     def _ans_overview(self, q, sku, reason, period):
         per = period or self.current
@@ -317,9 +424,11 @@ class StoreAgent:
         ]
         if attr:
             blocks.append(h("退货原因归因"))
+            rows5 = attr[:5]
             blocks.append(table(
                 ["原因", "退货单", "占退货比", "损耗"],
-                [[r["name"], str(r["count"]), PCT(r["share"]), MONEY(r["loss"])] for r in attr[:5]],
+                [[r["name"], str(r["count"]), PCT(r["share"]), MONEY(r["loss"])] for r in rows5],
+                items=[{"kind": "reason", "code": r["code"]} for r in rows5],
             ))
             blocks.append(p(f"最大头是「{top['name']}」，占 {PCT(top['share'])}，"
                             f"贡献损耗 {MONEY(top['loss'])}。"))
@@ -414,6 +523,8 @@ class StoreAgent:
                 blocks.append(table(
                     ["主因", "子维度", "单数", "占该原因比"],
                     [[s["name"], s["subtype"], str(s["count"]), PCT(s["share_in_label"])] for s in focus],
+                    items=[{"kind": "subtype", "code": s["label"], "subtype": s["subtype"]}
+                           for s in focus],
                 ))
         ev = self.rag.search(f"{sku['cat2']} {classifier.REASON_DEFS.get(top['code'], {}).get('name', '') if top else ''}",
                              topk=3, sku_id=sku["sku_id"], period=per)
@@ -488,10 +599,12 @@ class StoreAgent:
             blocks.append(p(f"主因已经从「{cmp_['top_from']['name']}」转向「{cmp_['top_to']['name']}」。"))
         else:
             blocks.append(p(f"两期主因同为「{cmp_['top_to']['name']}」，但内部结构有变化。"))
+        rows6 = cmp_["rows"][:6]
         blocks.append(table(
             ["原因", f"{a}", f"{b}", "变化"],
             [[r["name"], PCT(r["a_share"]), PCT(r["b_share"]), f"{r['delta_pt']:+.1f} pt"]
-             for r in cmp_["rows"][:6]],
+             for r in rows6],
+            items=[{"kind": "reason", "code": r["code"]} for r in rows6],
         ))
         blocks.append(h("为什么变了（从数据里找的结构性变化）"))
         blocks.append(ul([
