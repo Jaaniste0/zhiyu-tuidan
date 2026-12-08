@@ -253,6 +253,79 @@ async function main() {
     await ev(`document.querySelector(".rail-btn[data-view='fin']").click()`, 1400);
   }
 
+  // 看板页签（导出整改清单的落点）
+  if (scenario === "dash") {
+    await ev(`(() => {
+      document.getElementById('body').classList.remove('drawer-closed');
+      setTimeout(() => {
+        const b = document.querySelector("#tabs button[data-tab='dash']");
+        if (b) b.click();
+      }, 150);
+      return 1;
+    })()`, 1000);
+  }
+
+  // 点开「色差预期」那一行，看图像核验卡片是否出现
+  if (scenario === "colordetail") {
+    await ev(`(() => {
+      const i = document.getElementById('input');
+      i.value = '主因是怎么变的？';
+      document.getElementById('sendBtn').click();
+      return 1;
+    })()`, 3000);
+    const hit = await ev(`(() => {
+      const rows = Array.from(document.querySelectorAll('.tbl-clickable .tbl-r'));
+      const r = rows.find(function (x) { return (x.textContent || '').indexOf('色差') >= 0; });
+      if (!r) return '找不到色差行';
+      r.click();
+      return 'clicked: ' + r.textContent.trim().slice(0, 24);
+    })()`, 1600);
+    console.log("COLORDETAIL:", hit);
+    // 图像核验卡片在详情最下面，滚到底才能看见
+    await ev(`(() => {
+      const b = document.querySelector('.drawer-body');
+      if (b) b.scrollTop = b.scrollHeight;
+      return 1;
+    })()`, 800);
+  }
+
+  // 走通一次真实的色差比对：塞两张纯色图进 file input，点按钮，把结论打出来
+  if (scenario === "colorprobe") {
+    await ev(`(() => {
+      const i = document.getElementById('input');
+      i.value = '主因是怎么变的？';
+      document.getElementById('sendBtn').click();
+      return 1;
+    })()`, 3000);
+    await ev(`(() => {
+      const rows = Array.from(document.querySelectorAll('.tbl-clickable .tbl-r'));
+      const r = rows.find(function (x) { return (x.textContent || '').indexOf('色差') >= 0; });
+      if (r) r.click();
+      return !!r;
+    })()`, 1800);
+
+    await S("DOM.enable");
+    const { root } = await S("DOM.getDocument", { depth: -1 });
+    const inputs = await S("DOM.querySelectorAll", {
+      nodeId: root.nodeId, selector: "#p-detail input[type=file]",
+    });
+    const ids = (inputs && inputs.nodeIds) || [];
+    if (ids.length >= 2) {
+      await S("DOM.setFileInputFiles", { files: [process.cwd() + "/out/probe-a.png"], nodeId: ids[0] });
+      await S("DOM.setFileInputFiles", { files: [process.cwd() + "/out/probe-b.png"], nodeId: ids[1] });
+      await sleep(300);
+      await ev(`document.querySelector('#p-detail .st-submit').click()`, 2600);
+      const txt = await ev(`(() => {
+        const cards = document.querySelectorAll('#p-detail .dcard');
+        const last = cards[cards.length - 1];
+        return last ? last.innerText.replace(/\\s+/g, ' ').slice(0, 220) : 'no card';
+      })()`, 150);
+      console.log("PROBE:", txt);
+    } else {
+      console.log("PROBE: 没找到两个 file input，实际", ids.length);
+    }
+  }
+
   if (scenario === "hover" || scenario === "detail") {
     await ev(`(() => {
       const i = document.getElementById('input');

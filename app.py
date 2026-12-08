@@ -51,7 +51,7 @@ def _preload_dense_deps():
 threading.Thread(target=_preload_dense_deps, name="preload-sklearn", daemon=True).start()
 
 from core import agent as agent_mod  # noqa: E402  (顺序有意为之：先起预载线程)
-from core import charts, data_loader, llm_client, metrics, rag, staff
+from core import charts, data_loader, llm_client, metrics, rag, report, staff
 
 BASE = os.path.dirname(os.path.abspath(__file__))
 DATA = os.path.join(BASE, "data")
@@ -703,6 +703,30 @@ def reason_name(code: str) -> str:
     return REASON_DEFS.get(code, {}).get("name", code)
 
 
+# --------------------------------------------------------------------- 整改清单导出
+class ExportPlanResource(Resource):
+    """
+    `export` 这个权限从第一版就挂在店主和运营身上，界面上却一直没有出口。
+    这里补上：导出一张能直接甩进直播团队群的执行表，不是把对话记录打成 txt。
+
+    走 GET 而不是 POST：下载类接口用 GET 才能被浏览器的 <a download> 直接接住，
+    也就不需要在前端拼 Blob。
+    """
+
+    def get(self):
+        guard = need("export")
+        if guard:
+            return guard
+        STATE.ensure()
+        per = request.args.get("period") or STATE.agent.current
+        if per not in STATE.agent.periods:
+            per = STATE.agent.current
+        blob = report.plan_csv(STATE.df, per, STATE.agent.ab)
+        log.info("导出整改清单 period=%s bytes=%d", per, len(blob))
+        return send_file(io.BytesIO(blob), mimetype="text/csv; charset=utf-8",
+                         as_attachment=True, download_name=report.filename(per))
+
+
 # --------------------------------------------------------------------- 图像通道
 class AnalyzeImageResource(Resource):
     """
@@ -861,6 +885,7 @@ api.add_resource(UploadResource, "/api/dataset/upload")
 api.add_resource(ResetResource, "/api/dataset/reset")
 api.add_resource(SampleResource, "/api/dataset/sample")
 api.add_resource(FinanceResource, "/api/finance")
+api.add_resource(ExportPlanResource, "/api/export/plan")
 api.add_resource(AttributionChart, "/api/chart/attribution.png")
 api.add_resource(FinanceChart, "/api/chart/finance.png")
 api.add_resource(CostChart, "/api/chart/cost.png")

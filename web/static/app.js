@@ -292,6 +292,25 @@
     var box = $("#p-dash");
     box.innerHTML = "";
 
+    // export 这个权限第一版就挂在店主和运营身上，界面上一直没有出口。
+    // 这里补一个：整张执行表导成 CSV，能直接甩进直播团队群。
+    // 没有这个权限的身份看不到按钮，真拦还是靠后端 need("export")。
+    if ((st.user.caps || []).indexOf("export") >= 0) {
+      var ce = el("div", "dcard");
+      ce.appendChild(el("h4", null,
+        "<span>整改清单</span><span>" + plabel(S.period) + "</span>"));
+      ce.appendChild(el("div", "note",
+        "一行一个原因：单数 / 占比 / 损耗 / 优先级 / 动作 / 可直接念的话术 / 成本 / 责任人。"));
+      var ae = el("a", "small-btn", "下载 CSV");
+      ae.href = "/api/export/plan?period=" + encodeURIComponent(S.period || "");
+      ae.setAttribute("download", "");
+      ae.style.display = "inline-block";
+      ae.style.textDecoration = "none";
+      ae.style.lineHeight = "1.6";
+      ce.appendChild(ae);
+      box.appendChild(ce);
+    }
+
     var c1 = el("div", "dcard");
     var cmp = k.compare;
     c1.appendChild(el("h4", null, "<span>退货率</span><span class='delta " +
@@ -1018,11 +1037,77 @@
       head.appendChild(el("div", "note", "与对话同一套计算，数字与表格一致。"));
       box.appendChild(head);
       (j.data.blocks || []).forEach(function (b) { box.appendChild(renderBlock(b)); });
+      // 图像通道只在「色差」这一类下面给入口：颜色是唯一能靠像素算出来的东西，
+      // 不做「AI 识别做工/材质」这种一听就假的承诺。
+      if (item.code === "COLOR") box.appendChild(colorProbeCard());
       var b2 = document.querySelector(".drawer-body");
       if (b2) b2.scrollTop = 0;
     }).catch(function () {
       box.innerHTML = "<div class='empty'>取详情失败，稍后再点一次。</div>";
     });
+  }
+
+  /* 图像通道：买家实拍图 vs 商详主图，只比平均色相 / 亮度 / 饱和度。
+     阈值与判定都在后端（core/classifier.image_scores），前端只负责把数摆出来——
+     同一张图在前端算一遍、后端算一遍，迟早出现两套结论。 */
+  function colorProbeCard() {
+    var card = el("div", "dcard");
+    card.appendChild(el("h4", null, "<span>色差核验</span><span>图像通道</span>"));
+    card.appendChild(el("div", "note",
+      "上传买家实拍图，可选再传商详主图。比较平均色相、亮度、饱和度偏移，" +
+      "只作为色差这一路的加分项，不单独定因。"));
+
+    function fileField(label) {
+      var input = document.createElement("input");
+      input.type = "file";
+      input.accept = "image/*";
+      var l = el("label", "st-field");
+      l.appendChild(el("span", null, esc(label)));
+      l.appendChild(input);
+      return { wrap: l, input: input };
+    }
+
+    var f1 = fileField("买家实拍图（必选）");
+    var f2 = fileField("商详主图（可空）");
+    card.appendChild(f1.wrap);
+    card.appendChild(f2.wrap);
+
+    var btn = el("button", "st-submit", "比对色差");
+    btn.type = "button";
+    var out = el("div", "note");
+    card.appendChild(btn);
+    card.appendChild(out);
+
+    btn.addEventListener("click", function () {
+      if (!f1.input.files || !f1.input.files[0]) {
+        toast("先选一张买家实拍图", true);
+        return;
+      }
+      var fd = new FormData();
+      fd.append("buyer", f1.input.files[0]);
+      if (f2.input.files && f2.input.files[0]) fd.append("listing", f2.input.files[0]);
+
+      btn.disabled = true;
+      out.textContent = "比对中…";
+      fetch("/api/analyze-image", { method: "POST", body: fd })
+        .then(function (r) { return r.json(); })
+        .then(function (j) {
+          btn.disabled = false;
+          out.innerHTML = "";
+          if (!j.ok) { out.textContent = j.error || "比对失败"; return; }
+          var d = j.data, f = d.features;
+          out.appendChild(el("div", null, "<b>" + esc(d.verdict) + "</b>"));
+          out.appendChild(el("div", null,
+            "色相偏移 " + f.hue_shift + "° · 亮度偏移 " + f.bright_shift +
+            " · 饱和度偏移 " + f.sat_shift));
+          out.appendChild(el("div", null, esc(d.note)));
+        })
+        .catch(function () {
+          btn.disabled = false;
+          out.textContent = "网络异常，稍后再试一次。";
+        });
+    });
+    return card;
   }
 
   /* ---------------------------------------------------------------- 财务 */

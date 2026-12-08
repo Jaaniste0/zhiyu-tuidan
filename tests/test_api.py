@@ -312,6 +312,76 @@ def test_cannot_delete_self(owner):
     assert "当前登录" in r.get_json()["error"]
 
 
+# --------------------------------------------------------------------- 整改清单
+def test_export_plan_csv(owner):
+    r = owner.get("/api/export/plan")
+    assert r.status_code == 200
+    assert r.mimetype.startswith("text/csv")
+    # 带 BOM：Excel 双击打开才不是乱码。这条是给真实商家用的，不是给测试看的。
+    assert r.data[:3] == b"\xef\xbb\xbf"
+
+    text = r.data.decode("utf-8-sig")
+    head = text.splitlines()[0]
+    assert "优先级" in head and "可直接念的话术" in head and "责任人" in head
+    assert "尺码" in text
+    # 态度要诚实：没做过对照实验的原因，不许写一个看起来精确的百分比
+    assert "未做对照实验" in text
+    assert "filename" in r.headers["Content-Disposition"]
+
+
+def test_export_denied_for_service(kefu):
+    """客服主管的 caps 里没有 export。前端不给按钮只是省事，这里必须 403。"""
+    assert kefu.get("/api/export/plan").status_code == 403
+
+
+def test_export_requires_login(client):
+    assert client.get("/api/export/plan").status_code == 401
+
+
+# --------------------------------------------------------------------- 图像通道
+def test_image_channel_detects_hue_shift(owner):
+    from PIL import Image
+
+    def png(rgb):
+        buf = io.BytesIO()
+        Image.new("RGB", (64, 64), rgb).save(buf, "PNG")
+        buf.seek(0)
+        return buf
+
+    r = owner.post("/api/analyze-image", data={
+        "buyer": (png((150, 40, 40)), "buyer.png"),      # 偏红
+        "listing": (png((40, 40, 150)), "listing.png"),  # 偏蓝
+    }, content_type="multipart/form-data")
+    assert r.status_code == 200
+    d = r.get_json()["data"]
+    assert d["features"]["hue_shift"] > 8          # 超过 8 度阈值
+    assert d["evidence_score"]["COLOR"] > 0
+    assert "色差" in d["verdict"]
+
+
+def test_image_channel_same_image_no_penalty(owner):
+    from PIL import Image
+
+    def png(rgb):
+        buf = io.BytesIO()
+        Image.new("RGB", (64, 64), rgb).save(buf, "PNG")
+        buf.seek(0)
+        return buf
+
+    r = owner.post("/api/analyze-image", data={
+        "buyer": (png((90, 120, 90)), "a.png"),
+        "listing": (png((90, 120, 90)), "b.png"),
+    }, content_type="multipart/form-data")
+    d = r.get_json()["data"]
+    assert d["features"]["hue_shift"] < 1
+    assert d["verdict"] == "未检出色差"
+
+
+def test_image_channel_requires_file(owner):
+    r = owner.post("/api/analyze-image", data={}, content_type="multipart/form-data")
+    assert r.status_code == 400
+
+
 def test_cannot_delete_last_owner(client, login):
     # 注意：这条会删掉演示账号 laoban，故意放在文件最后。
     # 用的是 tmp 目录里的独立 db，不会碰到 data/staff.db 里那三个演示账号。
