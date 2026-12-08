@@ -48,7 +48,15 @@
     W7A: "第 7 周话术实验 A 组：沿用原话术，只看尺码原因",
     W7B: "第 7 周话术实验 B 组：开价前加一句尺码提示"
   };
-  function plabel(p) { return PERIOD_LABEL[p] || p || "—"; }
+  // 上传自己的表时，装载层会按周派生 W1/W2…，这里的兜底把这类代号也换成人话，
+  // 免得商家在按钮上看到「W3」这种只有开发看得懂的键名。
+  function plabel(p) {
+    if (PERIOD_LABEL[p]) return PERIOD_LABEL[p];
+    var s = p || "";
+    if (s === "ALL") return "全部数据";
+    var m = /^W(\d+)$/.exec(s);
+    return m ? ("第" + Number(m[1]) + "周") : (s || "—");
+  }
   function phint(p) { return PERIOD_HINT[p] || ""; }
 
   /* ---------------------------------------------------------------- 登录态 */

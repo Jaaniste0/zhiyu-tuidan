@@ -150,7 +150,17 @@ PERIOD_CN = {
 
 
 def pcn(p) -> str:
-    return PERIOD_CN.get(p, str(p) if p else "当前周期")
+    """周期代码转人话。上传的表没有周期字段时，装载层会按周派生 W1/W2…，
+    这类通用编号同样要换掉，否则商家会在按钮上看到 W3 这种代号。"""
+    s = str(p or "")
+    if s in PERIOD_CN:
+        return PERIOD_CN[s]
+    if s == "ALL":
+        return "全部数据"
+    m = re.match(r"^W(\d+)$", s)
+    if m:
+        return f"第{int(m.group(1))}周"
+    return s or "当前周期"
 
 
 def _grams(s: str, n: int = 2) -> set:
