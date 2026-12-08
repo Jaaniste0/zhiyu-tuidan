@@ -47,7 +47,7 @@ def _preload_dense_deps():
 threading.Thread(target=_preload_dense_deps, name="preload-sklearn", daemon=True).start()
 
 from core import agent as agent_mod  # noqa: E402  (顺序有意为之：先起预载线程)
-from core import charts, data_loader, metrics, rag
+from core import charts, data_loader, llm_client, metrics, rag
 
 BASE = os.path.dirname(os.path.abspath(__file__))
 DATA = os.path.join(BASE, "data")
@@ -331,6 +331,17 @@ def _sse(payload) -> str:
 # 首块不受影响——第一句永远是立即到的。
 STREAM_GAP = float(os.environ.get("STREAM_GAP_MS", "40")) / 1000.0
 
+# --------------------------------------------------------------------- 润色层
+# 规则引擎算完立刻推全部块（首块 0.6 ms），大模型润色走的是「后补一句」的路子：
+# 线程在块还没推完时就发出去，块推完再取结果。也就是说那 1 秒的模型往返
+# 被藏在了本来就有的流式节奏里，用户感知不到额外等待。
+LLM_TIMEOUT = float(os.environ.get("LLM_TIMEOUT_S", "8"))
+
+# 只给「有实打实结论可复述」的意图润色。日常对话、范围外、能力说明不润：
+# 这三类没有事实包，让模型张嘴就是给它机会编。
+LLM_INTENTS = {"overview", "why", "compare", "finance", "advice", "ab",
+               "evidence", "dataset"}
+
 
 class ChatResource(Resource):
     """
@@ -356,7 +367,14 @@ class ChatResource(Resource):
             period = None
 
         if body.get("stream") is False:
-            return ok(STATE.agent.ask(q, period=period))
+            # 非流式这条只给脚本和自检用，不讲究延迟，直接同步润色
+            out = STATE.agent.ask(q, period=period)
+            if out["intent"] in LLM_INTENTS and llm_client.enabled():
+                facts = llm_client.facts_from_blocks(
+                    out["blocks"], q, out["intent"],
+                    period or getattr(STATE.agent, "current", ""))
+                out["polish"] = llm_client.polish(facts, timeout=LLM_TIMEOUT)
+            return ok(out)
 
         def gen():
             yield _sse({"type": "start", "ts": int(time.time() * 1000)})
@@ -369,11 +387,45 @@ class ChatResource(Resource):
                 return
             yield _sse({"type": "meta", "intent": res["intent"],
                         "receipt": res["receipt"], "suggest": res["suggest"]})
+
             blocks = res["blocks"]
+            # 先把润色请求发出去，再慢慢推块——模型往返与流式节奏重叠，不叠加
+            box = {}
+            th = None
+            if res["intent"] in LLM_INTENTS and llm_client.enabled():
+                facts = llm_client.facts_from_blocks(
+                    blocks, q, res["intent"], period or getattr(STATE.agent, "current", ""))
+
+                def _run():
+                    try:
+                        box["r"] = llm_client.polish(facts, timeout=LLM_TIMEOUT)
+                    except Exception as e:  # noqa: BLE001
+                        box["r"] = {"text": "", "accepted": False, "ms": 0,
+                                    "model": llm_client.model_name(),
+                                    "reason": f"调用失败：{e.__class__.__name__}"}
+
+                th = threading.Thread(target=_run, name="llm-polish", daemon=True)
+                th.start()
+
             for i, b in enumerate(blocks):
                 yield _sse({"type": "block", "index": i, "block": b})
                 if i + 1 < len(blocks) and STREAM_GAP > 0:
                     time.sleep(STREAM_GAP)
+
+            # 润色结果作为独立事件后补。超时就不推——少一句话比多等一句好。
+            if th is not None:
+                th.join(timeout=LLM_TIMEOUT + 1.0)
+                r = box.get("r")
+                if r:
+                    yield _sse({"type": "polish", "text": r["text"],
+                                "accepted": r["accepted"], "reason": r["reason"],
+                                "ms": r["ms"], "model": r["model"]})
+                else:
+                    yield _sse({"type": "polish", "text": "", "accepted": False,
+                                "reason": f"润色超时（{LLM_TIMEOUT:.0f}s），已跳过",
+                                "ms": int(LLM_TIMEOUT * 1000),
+                                "model": llm_client.model_name()})
+
             yield _sse({"type": "done", "elapsed_ms": res.get("elapsed_ms")})
             yield "data: [DONE]\n\n"
 
@@ -642,6 +694,7 @@ class HealthResource(Resource):
             "source": STATE.source,
             "load_ms": STATE.load_ms,
             "dense_ready": STATE.retriever.matrix is not None if STATE.retriever else False,
+            "llm": llm_client.stat(),
         })
 
 
@@ -716,4 +769,11 @@ if __name__ == "__main__":
     bootstrap()
     port = int(os.environ.get("PORT", 5180))
     print(f"[zhiyu-tuidan] 数据集就绪，用时 {int((time.time() - t) * 1000)} ms")
+    st = llm_client.stat()
+    if st["on"]:
+        print(f"[zhiyu-tuidan] 润色层已启用：{st['model']}（仅改写措辞，数字由规则引擎给出）")
+    elif st["has_key"]:
+        print("[zhiyu-tuidan] 润色层被 LLM_ON=0 关闭，全程使用模板文案")
+    else:
+        print("[zhiyu-tuidan] 未配置 LLM_API_KEY，润色层不启用，模板文案照常可用")
     app.run(host="127.0.0.1", port=port, debug=False, threaded=True)

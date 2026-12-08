@@ -22,7 +22,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 import pandas as pd
 
-from core import advice, agent, classifier, data_loader, metrics, rag
+from core import advice, agent, classifier, data_loader, llm_client, metrics, rag
 
 GT = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "data", "_ground_truth.csv")
 
@@ -162,6 +162,36 @@ def main():
         print(f"  {flag}{q:<20} → {got}")
     print(f"  命中 {ok}/{len(cases)}")
     assert ok == len(cases), "意图路由未全覆盖"
+
+    hr("9. 润色层闸门（不联网，只验校验逻辑）")
+    # 润色层的存在意义是「换个说法」，不是「多算一个数」。这一节把它必须拒绝的
+    # 几种典型输出逐条跑一遍——数字闸门不能用「模型应该不会吧」来保证。
+    blocks = [
+        {"t": "h", "v": "P3 期退货诊断"},
+        {"t": "chips", "v": [{"k": "退货率", "v": "43.55%", "tone": "amber"}]},
+        {"t": "p", "v": "本期共 1720 单，退货 749 单。最大头是「尺码预期偏差」，占 39.8%。"},
+        {"t": "table", "v": {"head": ["原因", "退货单"], "rows": [["尺码预期偏差", "310"]]}},
+    ]
+    facts = llm_client.facts_from_blocks(blocks, "为什么退货这么多", "overview", "P3")
+    allowed = llm_client._allowed_numbers(facts)
+    print(f"  事实包条目 {len(facts['已算好的结论'])} 行，可用数字 {len(allowed)} 个")
+    assert "39.8" in allowed and "1720" in allowed, "事实包应含全部已展示数字"
+
+    good = "P3 期退货率 43.55%，1720 单里退了 749 单，最大头是「尺码预期偏差」，占 39.8%。"
+    assert not [n for n in llm_client._numbers(good) if n not in allowed], "合规文案不应被拦"
+    print("  合规文案（数字全部来自事实包）  放行")
+
+    for bad_text, why in [
+        ("P3 期退货率 43.55%，比上期下降了 12.6 个百分点。", "凭空多出 12.6"),
+        ("尺码问题占了四成，是最大头。", "中文数词「四成」"),
+        ("退货单里百分之三十五是尺码问题。", "中文数词「百分之三十五」"),
+    ]:
+        hit = [n for n in llm_client._numbers(bad_text) if n not in allowed]
+        cn = llm_client._CN_PCT_RE.findall(bad_text)
+        blocked = bool(hit or cn)
+        print(f"  {'拦截' if blocked else '漏过'}  {bad_text}   ← {why}")
+        assert blocked, f"闸门漏过：{bad_text}"
+    print("  三类违规输出全部拦截，退回模板文案")
 
     print("\n全部检查通过。\n")
 

@@ -588,6 +588,76 @@ button { cursor: pointer; border: none; background: none; }
   padding-left: 10px;
 }
 
+/* ------------------------------------------------------------------ 润色层 */
+/* 大模型只被允许改写措辞，所以视觉上必须与规则结论明确区分开：
+   紫色调 + 独立徽章 +「校验通过 / 已拦截」标记，一眼能看出这段不是算出来的。 */
+.blk.polish {
+  margin: 16px 0 4px;
+  padding: 13px 16px 12px;
+  border-radius: 12px;
+  border: 1px solid rgba(125, 99, 144, .26);
+  background: linear-gradient(142deg, rgba(125, 99, 144, .10), rgba(79, 109, 122, .055));
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, .7);
+}
+
+.blk.polish .ph {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 8px;
+}
+.blk.polish .ph b {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--violet);
+  letter-spacing: .02em;
+}
+.blk.polish .ph .tag {
+  font-size: 11px;
+  line-height: 1.6;
+  padding: 0 7px;
+  border-radius: 99px;
+  background: rgba(125, 99, 144, .14);
+  color: var(--violet);
+}
+.blk.polish .ph .ms {
+  margin-left: auto;
+  font-size: 11px;
+  color: var(--muted);
+  font-family: var(--mono);
+  font-variant-numeric: tabular-nums;
+}
+
+.blk.polish .tx {
+  font-size: 13.5px;
+  line-height: 1.88;
+  color: var(--ink);
+}
+.blk.polish .gk {
+  margin-top: 9px;
+  font-size: 11.5px;
+  line-height: 1.7;
+  color: var(--muted);
+}
+
+/* 被拦下的形态：把草稿划掉而不是藏起来，拦截这件事本身要看得见 */
+.blk.polish.bad {
+  border-color: rgba(168, 69, 92, .3);
+  background: linear-gradient(142deg, rgba(168, 69, 92, .075), rgba(168, 69, 92, .03));
+}
+.blk.polish.bad .ph b { color: var(--rose); }
+.blk.polish.bad .ph .tag {
+  background: rgba(168, 69, 92, .13);
+  color: var(--rose);
+}
+.blk.polish .drop {
+  font-size: 12.5px;
+  line-height: 1.8;
+  color: var(--muted);
+  text-decoration: line-through;
+  text-decoration-color: rgba(168, 69, 92, .5);
+}
+
 .kv-grid {
   display: grid;
   grid-template-columns: repeat(auto-fit, minmax(156px, 1fr));
@@ -597,7 +667,6 @@ button { cursor: pointer; border: none; background: none; }
   margin: 10px 0;
   background: #fff;
 }
-
 .kv-cell {
   background: #fff;
   padding: 9px 12px;

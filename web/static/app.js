@@ -377,6 +377,30 @@
     return d;
   }
 
+  // 润色层：大模型只被允许换一种说法，所以它在界面上也必须跟规则结论长得不一样，
+  // 不能让人误以为这些数字是模型算的。通过校验和当场拦截两种形态都要能看见。
+  function renderPolish(j) {
+    var d = el("div", "blk polish" + (j.accepted ? "" : " bad"));
+    var head = el("div", "ph");
+    head.innerHTML =
+      "<b>口播版结论</b>" +
+      "<span class='tag'>" + (j.accepted ? "数字校验通过" : "已拦截") + "</span>" +
+      "<span class='ms'>" + esc(j.model || "") + " · " + (j.ms || 0) + " ms</span>";
+    d.appendChild(head);
+
+    if (j.accepted && j.text) {
+      d.appendChild(el("div", "tx", esc(j.text)));
+    } else if (j.text) {
+      d.appendChild(el("div", "drop", esc(j.text)));
+      d.appendChild(el("div", "gk", "上面的草稿已被丢弃，因为它" + esc(j.reason || "") + "。界面只保留规则引擎算出的结论。"));
+      return d;
+    }
+    d.appendChild(el("div", "gk", j.accepted
+      ? "这段只做措辞改写，不产生任何新数字；每个数字都能在事实包里逐一对上。"
+      : "润色这一段没有产出可用内容：" + esc(j.reason || "未知原因") + "。规则结论不受影响。"));
+    return d;
+  }
+
   function addUserBubble(text) {
     var t = el("div", "turn");
     var w = el("div", "msg-user");
@@ -446,6 +470,11 @@
               // 节奏由后端控（块间 40 ms），这里不再二次错峰，否则两段延迟会叠起来
               node.style.animationDelay = "0ms";
               wrap.body.appendChild(node);
+              scrollBottom();
+            } else if (j.type === "polish") {
+              if (first) { cur.remove(); first = false; }
+              if (receipt) receipt.llm = j;
+              wrap.body.appendChild(renderPolish(j));
               scrollBottom();
             } else if (j.type === "error") {
               if (first) { cur.remove(); first = false; }
@@ -520,6 +549,20 @@
       e.appendChild(f);
     }
     box.appendChild(e);
+
+    if (rc.llm) {
+      var lp = el("div", "dcard");
+      lp.appendChild(el("h4", null, "<span>润色层</span><span>" +
+        (rc.llm.accepted ? "校验通过" : "已拦截") + "</span>"));
+      lp.appendChild(el("div", null,
+        "<div style='font-size:12px;color:var(--muted);line-height:1.9'>" +
+        "模型 " + esc(rc.llm.model || "—") + " · 耗时 " + (rc.llm.ms || 0) + " ms" +
+        "<br>" + esc(rc.llm.reason || "") + "</div>"));
+      lp.appendChild(el("div", "note",
+        "润色只发生在结论算完之后，走的是并发的第二次请求；" +
+        "它的输出必须逐字对上事实包里的数字，否则整段丢弃，模板文案原样保留。"));
+      box.appendChild(lp);
+    }
 
     if (rc.rag) {
       var r = el("div", "dcard");
