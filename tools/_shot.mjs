@@ -134,9 +134,24 @@ async function main() {
     await ev(`window.dispatchEvent(new WheelEvent('wheel', {bubbles:true, deltaY:180}))`, 1000);
   } else if (scenario === "loginhover") {
     await go(BASE + "/login");
-    const r = await ev(`(() => { const b=document.getElementById('pitchTitle').getBoundingClientRect(); return {x:b.x+b.width/2, y:b.y+b.height/2}; })()`, 150);
+    const r = await ev(`(() => {
+      const c = document.querySelectorAll('#pitchTitle .ch')[3];
+      const b = c.getBoundingClientRect();
+      return {x: b.x + b.width / 2, y: b.y + b.height / 2};
+    })()`, 150);
     await S("Input.dispatchMouseEvent", { type: "mouseMoved", x: r.x, y: r.y });
-    await sleep(1200);
+    await sleep(700);
+    const probe = `(() => {
+      const cs = document.querySelectorAll('#pitchTitle .ch');
+      const f = i => getComputedStyle(cs[i]).transform + ' / ' + getComputedStyle(cs[i]).color;
+      return {hovered: f(3), neighbor: f(4), far: f(10)};
+    })()`;
+    console.log("CHAR HOVER:", await ev(probe, 100));
+    await S("Input.dispatchMouseEvent", { type: "mouseMoved", x: 20, y: 20 });
+    await sleep(600);
+    console.log("AFTER LEAVE:", await ev(probe, 100));
+    await S("Input.dispatchMouseEvent", { type: "mouseMoved", x: r.x, y: r.y });
+    await sleep(700);
   } else {
     await go(BASE + "/login");
     await ev(`(() => {

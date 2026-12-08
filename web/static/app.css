@@ -90,24 +90,25 @@ button { cursor: pointer; border: none; background: none; }
   cursor: default;
 }
 
-/* 逐字入场 + 逐字悬停波浪。JS 把每个汉字包成 .ch 并写入 --i 序号，
-   CSS 只管按序号错峰，这样改文案不用动样式。 */
+/* 逐字入场；悬停只作用于鼠标底下那一个字，别的字一动不动，也不改颜色。
+   JS 把每个汉字包成 .ch 并写入 --i 序号，只用于入场错峰。 */
 .gate-pitch h1 .ch {
   display: inline-block;
-  /* backwards 而不是 both：动画结束后不能再占着 transform，否则 hover 的位移会被关键帧盖掉 */
+  position: relative;
+  /* backwards 而不是 both：动画结束后不能再占着 transform，否则 hover 的放大
+     会被关键帧的 transform:none 盖掉 */
   animation: chRise .68s cubic-bezier(.2, .7, .3, 1) backwards;
   animation-delay: calc(var(--i) * 42ms);
-  transition: transform .34s cubic-bezier(.2, .7, .3, 1), color .34s;
+  transition: transform .28s cubic-bezier(.2, .7, .3, 1);
 }
 @keyframes chRise {
   from { opacity: 0; transform: translateY(16px) rotate(3deg); }
   to   { opacity: 1; transform: none; }
 }
-.gate-pitch h1:hover .ch {
-  transform: translateY(-6px) scale(1.055);
-  transition-delay: calc(var(--i) * 22ms);
+.gate-pitch h1 .ch:hover {
+  transform: scale(1.24) translateY(-3px);
+  z-index: 2;   /* 放大后压在相邻字上面，而不是被裁掉 */
 }
-.gate-pitch h1 .ch:hover { color: var(--accent); }
 
 .gate-pitch h1 em {
   font-style: normal;
@@ -170,7 +171,7 @@ html:not(.js) .pitch-more { opacity: 1; transform: none; }
 
 @media (prefers-reduced-motion: reduce) {
   .gate-pitch h1 .ch { animation: none; }
-  .gate-pitch h1:hover .ch { transform: none; }
+  .gate-pitch h1 .ch:hover { transform: none; }
   .pitch-more { transition: none; }
 }
 
