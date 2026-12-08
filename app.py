@@ -20,11 +20,9 @@
 
 from __future__ import annotations
 
-import hashlib
 import io
 import json
 import os
-import secrets
 import threading
 import time
 from datetime import datetime
@@ -47,11 +45,10 @@ def _preload_dense_deps():
 threading.Thread(target=_preload_dense_deps, name="preload-sklearn", daemon=True).start()
 
 from core import agent as agent_mod  # noqa: E402  (顺序有意为之：先起预载线程)
-from core import charts, data_loader, llm_client, metrics, rag
+from core import charts, data_loader, llm_client, metrics, rag, staff
 
 BASE = os.path.dirname(os.path.abspath(__file__))
 DATA = os.path.join(BASE, "data")
-ACCOUNTS = os.path.join(DATA, "accounts.json")
 
 app = Flask(__name__, static_folder="web/static", template_folder="web/templates")
 app.secret_key = os.environ.get("SECRET_KEY") or "zhiyu-tuidan-dev-key-2026"
@@ -67,7 +64,7 @@ ROLES = {
     "owner": {
         "name": "店主",
         "who": "陈",
-        "caps": ["dashboard", "chat", "finance", "finance_edit", "dataset", "export"],
+        "caps": ["dashboard", "chat", "finance", "finance_edit", "dataset", "export", "staff"],
         "desc": "看全量数据、改财务假设、导出整改报告",
     },
     "ops": {
@@ -84,30 +81,8 @@ ROLES = {
     },
 }
 
-DEFAULT_ACCOUNTS = [
-    {"username": "laoban", "password": "123456", "role": "owner", "store": "海宁许村 · 眠野家纺直播店"},
-    {"username": "yunying", "password": "123456", "role": "ops", "store": "海宁许村 · 眠野家纺直播店"},
-    {"username": "kefu", "password": "123456", "role": "service", "store": "海宁许村 · 眠野家纺直播店"},
-]
-
-
-def _hash(pw: str, salt: str) -> str:
-    return hashlib.pbkdf2_hmac("sha256", pw.encode(), salt.encode(), 120000).hex()
-
-
-def load_accounts() -> dict:
-    if not os.path.exists(ACCOUNTS):
-        db = {}
-        for a in DEFAULT_ACCOUNTS:
-            salt = secrets.token_hex(8)
-            db[a["username"]] = {"salt": salt, "pw": _hash(a["password"], salt),
-                                 "role": a["role"], "store": a["store"]}
-        os.makedirs(DATA, exist_ok=True)
-        with open(ACCOUNTS, "w", encoding="utf-8") as f:
-            json.dump(db, f, ensure_ascii=False, indent=2)
-        return db
-    with open(ACCOUNTS, encoding="utf-8") as f:
-        return json.load(f)
+# 账号库在 core/staff.py（SQLite 单表）。这里曾经是一个 accounts.json，
+# 老板能加人之后就撑不住了：并发写会互相覆盖，唯一约束也没地方挂。
 
 
 # --------------------------------------------------------------------- 全局状态
@@ -191,6 +166,7 @@ def _user():
     if not role:
         return None
     return {"username": u["username"], "role": u["role"], "role_name": role["name"],
+            "name": u.get("name") or role["who"],
             "store": u.get("store", ""), "caps": role["caps"], "desc": role["desc"]}
 
 
@@ -233,7 +209,8 @@ def index():
 
 @app.route("/login")
 def login():
-    return render_template("login.html")
+    # 演示账号从库里取，不再写死在模板里；新加的员工不会在这里被公开列出来
+    return render_template("login.html", demos=staff.demo_accounts())
 
 
 # --------------------------------------------------------------------- 鉴权
@@ -243,16 +220,16 @@ class LoginResource(Resource):
         username = (body.get("username") or "").strip()
         password = body.get("password") or ""
         role_want = body.get("role")
-        db = load_accounts()
-        rec = db.get(username)
+        rec = staff.verify(username, password)
         if not rec:
-            return err("账号不存在", 400)
-        if _hash(password, rec["salt"]) != rec["pw"]:
-            return err("密码不正确", 400)
+            # 账号不存在与密码错误合并成一句：分开说等于送给对方一个账号探测器
+            return err("账号或密码不正确", 400)
         if role_want and role_want != rec["role"]:
             return err(f"该账号的身份是「{ROLES[rec['role']]['name']}」，与所选身份不一致", 400)
-        session["user"] = {"username": username, "role": rec["role"], "store": rec["store"]}
-        return ok({"role": rec["role"], "role_name": ROLES[rec["role"]]["name"]})
+        session["user"] = {"username": username, "name": rec["name"],
+                           "role": rec["role"], "store": rec["store"]}
+        return ok({"role": rec["role"], "role_name": ROLES[rec["role"]]["name"],
+                   "name": rec["name"]})
 
 
 class LogoutResource(Resource):
@@ -684,6 +661,65 @@ class AnalyzeImageResource(Resource):
             return err(f"图像解析失败：{e}", 400)
 
 
+# --------------------------------------------------------------------- 员工管理
+class StaffResource(Resource):
+    """
+    老板的员工名册。
+
+    四个接口全部走 need("staff")，而这个 cap 只挂给 owner：
+    前端不显示页签只是不给入口，真正的闸门在这里。删人与重置密码尤其不能只靠界面。
+    """
+
+    def get(self):
+        guard = need("staff")
+        if guard:
+            return guard
+        return ok({
+            "staff": staff.list_staff(),
+            "stat": staff.stat(),
+            "roles": [{"code": k, "name": v["name"], "who": v["who"], "desc": v["desc"]}
+                      for k, v in ROLES.items()],
+        })
+
+    def post(self):
+        """新增员工，返回这一次的明文密码。库里只有加盐哈希，丢了只能重置。"""
+        guard = need("staff")
+        if guard:
+            return guard
+        body = request.get_json(silent=True) or {}
+        me = _user()
+        try:
+            rec = staff.create(body.get("name") or "", body.get("role") or "",
+                               (body.get("username") or "").strip(), by=me["name"])
+        except ValueError as e:
+            return err(str(e), 400)
+        return ok(rec)
+
+
+class StaffItemResource(Resource):
+    def delete(self, username):
+        guard = need("staff")
+        if guard:
+            return guard
+        me = _user()
+        try:
+            rec = staff.delete(username, me=me["username"])
+        except ValueError as e:
+            return err(str(e), 400)
+        return ok(rec)
+
+
+class StaffResetResource(Resource):
+    def post(self, username):
+        guard = need("staff")
+        if guard:
+            return guard
+        try:
+            return ok(staff.reset_password(username))
+        except ValueError as e:
+            return err(str(e), 404)
+
+
 # --------------------------------------------------------------------- 运行信息
 class HealthResource(Resource):
     def get(self):
@@ -722,6 +758,9 @@ api.add_resource(StateResource, "/api/state")
 api.add_resource(PeriodResource, "/api/period/<string:name>")
 api.add_resource(ChatResource, "/api/chat")
 api.add_resource(DetailResource, "/api/detail")
+api.add_resource(StaffResource, "/api/staff")
+api.add_resource(StaffItemResource, "/api/staff/<string:username>")
+api.add_resource(StaffResetResource, "/api/staff/<string:username>/reset")
 api.add_resource(UploadResource, "/api/dataset/upload")
 api.add_resource(ResetResource, "/api/dataset/reset")
 api.add_resource(SampleResource, "/api/dataset/sample")
@@ -760,7 +799,7 @@ api.handle_error = _handle_error
 
 # --------------------------------------------------------------------- 启动
 def bootstrap():
-    load_accounts()
+    staff.init()
     STATE.load()
 
 

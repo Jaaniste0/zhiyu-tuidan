@@ -87,13 +87,15 @@
 
       <div class="hint-row">
         <button class="link" id="demoToggle" type="button">演示账号</button>
-        <span>三个身份密码均为 123456</span>
+        <span>密码均为 123456 · 员工账号由店主添加</span>
       </div>
 
       <div class="accounts" id="accounts">
-        <button class="account-row" type="button" data-u="laoban"><span>店主 · 陈老板</span><code>laoban</code></button>
-        <button class="account-row" type="button" data-u="yunying"><span>运营 · 林专员</span><code>yunying</code></button>
-        <button class="account-row" type="button" data-u="kefu"><span>客服 · 周主管</span><code>kefu</code></button>
+        {% for d in demos %}
+        <button class="account-row" type="button" data-u="{{ d.username }}" data-r="{{ d.role }}">
+          <span>{{ d.role_name }} · {{ d.name }}</span><code>{{ d.username }}</code>
+        </button>
+        {% endfor %}
       </div>
     </div>
   </section>
@@ -124,7 +126,8 @@
       var u = b.dataset.u;
       document.getElementById("username").value = u;
       document.getElementById("password").value = "123456";
-      setRole(u === "laoban" ? "owner" : (u === "yunying" ? "ops" : "service"));
+      // 岗位跟着库里带的 data-r 走，别再靠账号名猜
+      setRole(b.dataset.r || "owner");
     });
   });
 

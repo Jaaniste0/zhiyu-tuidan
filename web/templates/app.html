@@ -169,6 +169,7 @@
         <button data-tab="data" type="button">数据</button>
         <button data-tab="rc" type="button">本轮回执</button>
         <button data-tab="detail" type="button">详情</button>
+        <button data-tab="staff" type="button" id="tabStaff" style="display:none">员工</button>
       </div>
       <div class="drawer-body">
         <div class="panel on" id="p-dash"></div>
@@ -176,6 +177,29 @@
         <div class="panel" id="p-data"></div>
         <div class="panel" id="p-rc"><div class="empty">发一轮提问后，这里会显示这一轮调用了哪些工具、口径是什么。</div></div>
         <div class="panel" id="p-detail"><div class="empty">点回答里表格的任意一行，这里会展开这一条的子维度、买家原话、整改动作和效果依据。</div></div>
+        <div class="panel" id="p-staff">
+          <div class="dcard">
+            <h4><span>添加员工</span><span id="staffStat">—</span></h4>
+            <div class="st-form">
+              <label class="st-field"><span>姓名</span>
+                <input id="stName" maxlength="20" placeholder="例如 王小雨" autocomplete="off">
+              </label>
+              <label class="st-field"><span>岗位</span>
+                <select id="stRole"></select>
+              </label>
+              <label class="st-field"><span>账号（留空自动生成）</span>
+                <input id="stUser" maxlength="20" placeholder="留空则按岗位编号，如 yunying02" autocomplete="off">
+              </label>
+              <button class="st-submit" id="stAdd" type="button">生成账号并写入数据库</button>
+            </div>
+            <div class="note" id="stMsg"></div>
+          </div>
+          <div class="dcard">
+            <h4><span>员工名册</span><span>SQLite · data/staff.db</span></h4>
+            <div id="staffList"><div class="empty">加载中…</div></div>
+            <div class="note">密码只存 pbkdf2 加盐哈希，明文仅在生成时显示一次。忘了密码就重置，重置同样只显示一次。</div>
+          </div>
+        </div>
       </div>
     </aside>
   </div>

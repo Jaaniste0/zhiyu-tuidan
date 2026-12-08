@@ -91,6 +91,9 @@ async function main() {
 
   if (scenario === "login") {
     await go(BASE + "/login");
+  } else if (scenario === "logindemo") {
+    await go(BASE + "/login");
+    await ev(`document.getElementById('demoToggle').click()`, 600);
   } else {
     await go(BASE + "/login");
     await ev(`(() => {
@@ -117,6 +120,26 @@ async function main() {
       document.getElementById('sendBtn').click();
       return 1;
     })()`, 4600);
+  }
+
+  if (scenario === "staff" || scenario === "staffadd") {
+    await ev(`(() => {
+      document.getElementById('body').classList.remove('drawer-closed');
+      setTimeout(() => {
+        const b = document.querySelector("#tabs button[data-tab='staff']");
+        if (b) b.click();
+      }, 200);
+      return 1;
+    })()`, 1200);
+    if (scenario === "staffadd") {
+      await ev(`(() => {
+        document.getElementById('stName').value = '郑小北';
+        document.getElementById('stRole').value = 'ops';
+        document.getElementById('stUser').value = 'zhengxb';
+        document.getElementById('stAdd').click();
+        return 1;
+      })()`, 1600);
+    }
   }
 
   if (scenario === "fin") {

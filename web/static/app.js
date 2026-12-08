@@ -94,6 +94,9 @@
     $("#stageSub").title = phint(st.current);
     document.querySelector(".rail-btn[data-view='fin']").disabled =
       st.user.caps.indexOf("finance") < 0;
+    // 员工页签只给店主。这里只是不给入口，能不能改由后端 need("staff") 说了算。
+    var tabStaff = $("#tabStaff");
+    if (tabStaff) tabStaff.style.display = st.user.caps.indexOf("staff") >= 0 ? "" : "none";
 
     var seg = $("#segPeriod");
     seg.innerHTML = "";
@@ -599,6 +602,154 @@
     }
   }
 
+  /* ---------------------------------------------------------------- 员工管理 */
+  // 老板专用。前端只负责入口与展示，能不能加人/删人由后端 need("staff") 判，
+  // 这里的 if 挡的是「手滑点开」，不是安全边界。
+  var STAFF = { roles: [], loaded: false };
+
+  function loadStaff() {
+    fetch("/api/staff").then(function (r) {
+      if (r.status === 401) { location.href = "/login"; return Promise.reject(); }
+      if (r.status === 403) return Promise.reject();
+      return r.json();
+    }).then(function (j) {
+      if (!j || !j.ok) return;
+      STAFF.roles = j.data.roles || [];
+      STAFF.loaded = true;
+      paintStaff(j.data);
+    }).catch(function () {});
+  }
+
+  function paintStaff(data) {
+    var box = $("#p-staff");
+    var stat = $("#staffStat");
+    if (stat) stat.textContent = data.stat.total + " 人 · 店主 " + data.stat.owners;
+
+    var sel = $("#stRole");
+    if (sel && !sel.options.length) {
+      (data.roles || []).forEach(function (r) {
+        var o = document.createElement("option");
+        o.value = r.code;
+        o.textContent = r.name + " · " + r.desc;
+        sel.appendChild(o);
+      });
+      sel.value = "ops";
+    }
+
+    var list = $("#staffList");
+    list.innerHTML = "";
+    (data.staff || []).forEach(function (p) {
+      var row = el("div", "staff-row");
+      var who = el("div", "who");
+      who.innerHTML = "<span class='nm'>" + esc(p.name) + "</span>" +
+        "<span class='role' data-r='" + esc(p.role) + "'>" + esc(p.role_name) + "</span>";
+      row.appendChild(who);
+
+      var ops = el("div", "ops");
+      var bReset = el("button", null, "重置密码");
+      bReset.type = "button";
+      bReset.addEventListener("click", function () { resetStaff(p); });
+      var bDel = el("button", "danger", "删除");
+      bDel.type = "button";
+      bDel.addEventListener("click", function () { delStaff(p); });
+      ops.appendChild(bReset);
+      ops.appendChild(bDel);
+      row.appendChild(ops);
+
+      // 「由 system 创建」这种话对着老板说不通，按来源换成人话
+      var from = p.created_by === "system" ? "系统预置"
+        : (p.created_by === "v1 迁移" ? "从旧版账号文件导入"
+          : "由 " + esc(p.created_by) + " 创建");
+      var acct = el("div", "acct");
+      acct.innerHTML = "<code>" + esc(p.username) + "</code>" +
+        "<span class='dot'></span><span>" + esc(p.created_at) + " · " + from + "</span>";
+      row.appendChild(acct);
+      list.appendChild(row);
+    });
+    if (!(data.staff || []).length) {
+      list.appendChild(el("div", "empty", "还没有员工账号。"));
+    }
+  }
+
+  function stMsg(text, bad) {
+    var m = $("#stMsg");
+    if (!m) return;
+    m.textContent = text;
+    m.style.color = bad ? "var(--rose)" : "var(--muted)";
+  }
+
+  // 账号密码只在生成那一刻出现一次，所以要在对话里留一条能被截图、能被转发的记录。
+  // 卡片与普通回答分开长相——这是凭证，不是诊断结论。
+  function sayCred(rec, mode) {
+    var t = newTurn();
+    var d = el("div", "blk cred");
+    var title = mode === "reset" ? "密码已重置" : "账号已开通";
+    var tag = mode === "reset" ? "旧密码即刻失效" : "仅此一次显示";
+    d.appendChild(el("div", "ph",
+      "<span>" + title + " · " + esc(rec.name) + "</span><span class='tag'>" + tag + "</span>"));
+    d.appendChild(el("div", "pt", "<span class='k'>账号</span><span class='v'>" + esc(rec.username) + "</span>"));
+    d.appendChild(el("div", "pt pw", "<span class='k'>初始密码</span><span class='v'>" +
+      esc(rec.password) + "</span>"));
+    d.appendChild(el("div", "pt", "<span class='k'>岗位</span><span class='v' style='font-family:inherit;font-size:13px'>" +
+      esc(rec.role_name) + "</span>"));
+    d.appendChild(el("div", "gk",
+      "已写入数据库 data/staff.db。库里只存 pbkdf2 加盐哈希，这条明文请现在转给本人，" +
+      "关掉之后谁也查不回来，忘了就在员工页重置。"));
+    t.body.appendChild(d);
+    t.foot.style.display = "none";
+    scrollBottom();
+  }
+
+  function addStaff() {
+    var name = ($("#stName").value || "").trim();
+    var role = $("#stRole").value;
+    var user = ($("#stUser").value || "").trim();
+    if (!name) { stMsg("先填员工姓名。", true); return; }
+    var btn = $("#stAdd");
+    btn.disabled = true;
+    fetch("/api/staff", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ name: name, role: role, username: user })
+    }).then(function (r) { return r.json().then(function (j) { return { s: r.status, j: j }; }); })
+      .then(function (o) {
+        btn.disabled = false;
+        if (!o.j.ok) { stMsg(o.j.error || "添加失败", true); return; }
+        $("#stName").value = "";
+        $("#stUser").value = "";
+        stMsg("已为「" + o.j.data.name + "」开通账号 " + o.j.data.username + "，凭证已写进对话。");
+        sayCred(o.j.data, "create");
+        loadStaff();
+        openDrawer("staff");
+      }).catch(function () {
+        btn.disabled = false;
+        stMsg("网络断了，重试一次。", true);
+      });
+  }
+
+  function resetStaff(p) {
+    if (!confirm("给「" + p.name + "」（" + p.username + "）重置密码？旧密码会立刻失效。")) return;
+    fetch("/api/staff/" + encodeURIComponent(p.username) + "/reset", { method: "POST" })
+      .then(function (r) { return r.json(); })
+      .then(function (j) {
+        if (!j.ok) { stMsg(j.error || "重置失败", true); return; }
+        sayCred(j.data, "reset");
+        loadStaff();
+      });
+  }
+
+  function delStaff(p) {
+    if (!confirm("删除员工「" + p.name + "」（" + p.username + "）？删掉之后这个账号立刻登不上，且不可恢复。"))
+      return;
+    fetch("/api/staff/" + encodeURIComponent(p.username), { method: "DELETE" })
+      .then(function (r) { return r.json(); })
+      .then(function (j) {
+        if (!j.ok) { stMsg(j.error || "删除失败", true); return; }
+        stMsg("已删除 " + j.data.name + "（" + j.data.username + "）。");
+        loadStaff();
+      });
+  }
+
   function paintEvidence(list) {
     var box = $("#p-ev");
     box.innerHTML = "";
@@ -624,6 +775,7 @@
   function tabTo(name) {
     $$("#tabs button").forEach(function (b) { b.classList.toggle("on", b.dataset.tab === name); });
     $$(".panel").forEach(function (p) { p.classList.toggle("on", p.id === "p-" + name); });
+    if (name === "staff") loadStaff();   // 名册随时可能被另一个店主页改动，每次打开都取
   }
 
   /* 点表格某一行 → 右侧回执栏展开这一条的来龙去脉 */
@@ -805,6 +957,9 @@
     $$("#tabs button").forEach(function (b) {
       b.addEventListener("click", function () { tabTo(b.dataset.tab); });
     });
+
+    var stAdd = $("#stAdd");
+    if (stAdd) stAdd.addEventListener("click", addStaff);
 
     $("#sendBtn").addEventListener("click", function () { ask(); });
     $("#input").addEventListener("keydown", function (e) {

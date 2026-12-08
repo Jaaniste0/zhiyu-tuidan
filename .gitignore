@@ -14,3 +14,8 @@ out/*.csv
 
 .DS_Store
 Thumbs.db
+
+# 员工账号库（SQLite，含演示账号的加盐哈希）
+data/staff.db
+data/staff.db-wal
+data/staff.db-shm
