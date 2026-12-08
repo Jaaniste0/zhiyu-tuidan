@@ -95,19 +95,25 @@ button { cursor: pointer; border: none; background: none; }
 .gate-pitch h1 .ch {
   display: inline-block;
   position: relative;
+  /* 左右留白跟着放大一起过渡：字变大时把相邻字推开，而不是压在人家身上 */
+  margin-inline: 0;
   /* backwards 而不是 both：动画结束后不能再占着 transform，否则 hover 的放大
      会被关键帧的 transform:none 盖掉 */
   animation: chRise .68s cubic-bezier(.2, .7, .3, 1) backwards;
   animation-delay: calc(var(--i) * 42ms);
-  transition: transform .28s cubic-bezier(.2, .7, .3, 1);
+  transition: transform .28s cubic-bezier(.2, .7, .3, 1),
+              margin-inline .28s cubic-bezier(.2, .7, .3, 1);
 }
 @keyframes chRise {
   from { opacity: 0; transform: translateY(16px) rotate(3deg); }
   to   { opacity: 1; transform: none; }
 }
 .gate-pitch h1 .ch:hover {
-  transform: scale(1.24) translateY(-3px);
-  z-index: 2;   /* 放大后压在相邻字上面，而不是被裁掉 */
+  /* 1.18 倍：放大 18% 时左右各让出约 0.09em，刚好容纳多出来的笔画。
+     放大倍数再高就会挤到邻居——之前 1.24 倍就是这么撞上去的。 */
+  transform: scale(1.18) translateY(-3px);
+  margin-inline: .09em;
+  z-index: 2;
 }
 
 .gate-pitch h1 em {
