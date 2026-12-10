@@ -20,15 +20,48 @@ from typing import Dict, List, Optional
 
 import pandas as pd
 
-from core import classifier
+from core import classifier, industry
 
 COST_FIELDS = [
-    ("ship_cost", "退回运费", "#5b7f95"),
-    ("pack_cost", "包装耗材", "#c69a5b"),
-    ("depr_cost", "二次销售折价", "#9b6b8f"),
-    ("cs_cost", "客服处理", "#6f8f6a"),
+    ("ship_cost", "cost_ship", "#5b7f95"),
+    ("pack_cost", "cost_pack", "#c69a5b"),
+    ("depr_cost", "cost_depr", "#9b6b8f"),
+    ("cs_cost", "cost_cs", "#6f8f6a"),
 ]
 
+
+def _L(key: str) -> str:
+    """取当前行业的界面用词（退货率 / 差评率，退回运费 / 配送费…）。
+
+    每次调用都读当前档案而不是在导入时算死：换行业是运行期动作，
+    把名词固化成常量，切过去之后财务口径的说明还是服装那套。
+    """
+    return industry.active().label(key)
+
+
+def cost_fields() -> List[tuple]:
+    """(字段, 中文名, 颜色)。中文名随行业变，所以是函数而不是常量。"""
+    return [(f, _L(k), c) for f, k, c in COST_FIELDS]
+
+
+def finance_doc() -> dict:
+    p, rate, loss = _L("problem"), _L("problem_rate"), _L("loss")
+    return {
+        "formula": [
+            f"单笔{loss} = {_L('cost_ship')} + {_L('cost_pack')} + {_L('cost_depr')} + {_L('cost_cs')}",
+            f"月损耗 = 月订单数 × {rate} × 单笔{loss}",
+            f"{rate}下降 X 个点 → 月减少{p}单数 = 月订单数 × X / 100",
+            f"月节省 = 月减少{p}单数 × 单笔{loss}（按成本项分别计算）",
+            "月净收益 = 月节省 − 月投入分摊",
+            "回本周期(月) = 一次性投入 ÷ (月节省 − 月运营投入)",
+        ],
+        "excluded": ["毛利损失（未成交不构成本已实现毛利）", "流量成本沉没（无法归因到单笔）",
+                     "品牌口碑折损（定性，不入账）"],
+    }
+
+
+#: 兼容旧调用点（tools/tests 里有直接引用它的）。内容与 apparel 一致，
+#: 真正要展示时用 finance_doc()，它会跟着当前行业走。
 FINANCE_DOC = {
     "formula": [
         "单笔退货损耗 = 退回运费 + 包装耗材 + 二次销售折价 + 客服处理",
@@ -181,26 +214,39 @@ def compare_periods(df: pd.DataFrame, a: str, b: str) -> dict:
 
 
 def ab_result(df: pd.DataFrame) -> Optional[dict]:
-    """第 7 周话术 A/B 实测：两组的尺码类退货率与置信区间（Wilson）。"""
+    """对照实验实测：两组的「实验原因」问题率与置信区间（Wilson）。
+
+    「实验针对哪个原因」由行业档案的 ab_reason 决定——服装是尺码，茶饮是
+    出餐慢，也可能是 None（这个行业没做实验）。写死尺码的话，切到奶茶店
+    以后这一整块会算出一个恒为 0 的数字，看起来像「实验失败」，实际是张冠李戴。
+    """
     a = df[(df["period"] == "W7A")]
     b = df[(df["period"] == "W7B")]
     if a.empty or b.empty:
         return None
 
-    def size_rate(g: pd.DataFrame):
+    prof = industry.active()
+    code = prof.ab_reason
+    if not code or code not in prof.reason_order:
+        return None
+
+    def rate_of(g: pd.DataFrame):
         n = len(g)
-        k = int(((g["is_return"]) & (g["归因"] == "SIZE")).sum())
+        k = int(((g["is_return"]) & (g["归因"] == code)).sum())
         p = k / n if n else 0.0
         lo, hi = _wilson(k, n)
         return {"n": n, "k": k, "rate": round(p * 100, 2),
                 "ci": [round(lo * 100, 2), round(hi * 100, 2)]}
 
-    ra, rb = size_rate(a), size_rate(b)
+    ra, rb = rate_of(a), rate_of(b)
     return {
         "a": ra, "b": rb,
         "delta_pt": round(rb["rate"] - ra["rate"], 2),
-        "label": "第 7 周 · 话术 A/B 试运行",
-        "hypothesis": "直播话术口播「此款偏小一码」+ 详情页补实测尺码表后，尺码类退货率下降",
+        "reason_code": code,
+        "reason_name": prof.reason_name(code),
+        "label": f"A/B 试运行（W7A vs W7B）· {prof.reason_name(code)}",
+        "hypothesis": f"针对「{prof.reason_name(code)}」的整改动作上线后，"
+                      f"该类{prof.label('problem_rate')}应低于原方案",
     }
 
 
@@ -232,7 +278,7 @@ def finance_model(df: pd.DataFrame, period: str, delta_pt: float,
     saved_orders = M * float(delta_pt) / 100.0
 
     comp = {}
-    for f, name, _ in COST_FIELDS:
+    for f, name, _ in cost_fields():
         comp[f] = round(saved_orders * prof[f], 2)
     monthly_saving = round(sum(comp.values()), 2)
 
@@ -264,8 +310,8 @@ def finance_model(df: pd.DataFrame, period: str, delta_pt: float,
         "roi": roi,
         "payback_months": payback,
         "net_margin_gain_pt": net_margin_gain,
-        "formula": FINANCE_DOC["formula"],
-        "excluded": FINANCE_DOC["excluded"],
+        "formula": finance_doc()["formula"],
+        "excluded": finance_doc()["excluded"],
     }
 
 
@@ -307,11 +353,12 @@ def business_verdict(fin: dict, ab: Optional[dict]) -> dict:
     passed = sum(1 for c in checks if c["pass"])
     level = "强" if passed >= 4 else ("成立" if passed >= 3 else "偏弱")
     text = {
-        "强": "四项校验全部或接近全部通过，退货率下降带来的成本节省足以覆盖改造投入，"
+        "强": f"四项校验全部或接近全部通过，{_L('problem_rate')}下降带来的成本节省足以覆盖改造投入，"
               "属于可以直接进预算的商业价值。",
         "成立": f"四项校验通过 {passed} 项，投入可回收且净利率有提升，建议先小批量跑两周再放量。",
         "偏弱": f"四项校验仅通过 {passed} 项，节省规模偏小或回本偏慢，建议先做话术改造这类零成本动作。",
-    }[level] if passed < 4 else "四项校验全部通过，退货率下降带来的成本节省远超改造投入，商业价值明确。"
+    }[level] if passed < 4 else (f"四项校验全部通过，{_L('problem_rate')}下降带来的成本节省"
+                                 f"远超改造投入，商业价值明确。")
     if passed >= 4:
         level = "强"
     return {"level": level, "score": passed, "text": text, "checks": checks}

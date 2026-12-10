@@ -196,9 +196,17 @@ def _upload(client, filename: str, content: bytes, mode: str = ""):
 @pytest.fixture
 def _demo_dataset_restored():
     """数据集是全进程共享的：上传成功会换掉它，用例结束必须退回演示集，
-    否则后面测出图、详情的用例读到的就是这份三行测试表。"""
+    否则后面测出图、详情的用例读到的就是这份三行测试表。
+
+    注意要先清库：上传会把表写进 store，而 STATE.load() 是「库里有就优先读库」。
+    只调 load() 不清库，恢复到的还是刚才那份三行 CSV——这个坑之前被
+    「原因名写死成服装」掩盖着，接入行业档案后立刻现形。
+    """
     yield
     import app as app_mod
+    from core import store as store_mod
+
+    store_mod.get_store().clear()
     app_mod.STATE.load()
 
 

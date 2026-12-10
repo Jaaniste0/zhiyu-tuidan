@@ -192,19 +192,50 @@
     t._h = setTimeout(function () { t.className = "toast"; }, 2400);
   }
 
+  /* ------------------------------------------------------------ 行业用词
+     界面上一个「退货」都不该写死：换成奶茶店，同一个位置要显示「差评」，
+     「退回运费」要显示「配送费」。所有用词都从当前行业档案的 labels 取，
+     档案在 /api/state 的 industry.profile.labels 里。下面这份只是兜底。 */
+  var LB_FALLBACK = {
+    problem: "退货", problem_rate: "退货率", problem_orders: "退货订单",
+    order: "订单", item: "商品", item_unit: "SKU", reason: "退货原因",
+    loss: "单笔损耗", store: "店铺", carrier: "承运商",
+    cost_ship: "退回运费", cost_pack: "包装耗材",
+    cost_depr: "二次销售折价", cost_cs: "客服处理"
+  };
+  function prof() {
+    return (S.state && S.state.industry && S.state.industry.profile) || {};
+  }
+  function lb(k) {
+    var p = prof();
+    return (p.labels && p.labels[k]) || LB_FALLBACK[k] || k;
+  }
+  function industryName() { return prof().name || "通用零售"; }
+  // 来源直接显示 builtin/model 是给开发看的。商家只需要知道
+  // 「这个是系统自带的」还是「系统后来自己学的」。
+  function srcCN(s) {
+    return { builtin: "系统内置", model: "模型补全", cache: "缓存补全",
+             manual: "自定义", web: "联网补全" }[s] || "系统内置";
+  }
+  function samples() {
+    var p = prof();
+    return (p.samples && p.samples.length) ? p.samples
+      : ["为什么这类" + lb("problem") + "多？", "主因是怎么变的？", "能省多少钱？", "我现在该改哪里？"];
+  }
+
   // 周期标签。W7A/W7B 不是两个星期，是同一条周的实验组与对照组，
   // 直接写 A/B 商家看不懂，所以按钮上就把「原话术」「加提示」写出来。
   var PERIOD_LABEL = {
     P1: "第1-2周", P2: "第3-4周", P3: "第5-6周",
     W7A: "第7周·原话术", W7B: "第7周·加提示"
   };
-  var PERIOD_HINT = {
-    P1: "第 1-2 周：物流破损高发期，同时是全系统的对比基线",
-    P2: "第 3-4 周：换顺丰特惠、加珍珠棉护角之后的头两周",
-    P3: "第 5-6 周：物流压下去之后，尺码问题抬头成第一主因",
-    W7A: "第 7 周话术实验 A 组：沿用原话术，只看尺码原因",
-    W7B: "第 7 周话术实验 B 组：开价前加一句尺码提示"
-  };
+  // 这里原来写死了每个周期的业务故事（「第 3-4 周换了承运商、加了护角」）。
+  // 那是演示集自己的经历，换成商家上传的表就变成假话——一个把别人的整改史
+  // 安在你头上的系统，比没有说明更糟。现在只解释周期代码本身的含义。
+  function phint(p) {
+    return "统计周期代码：" + (p || "—") +
+      "。上传自己的表时按周派生，这里会换成「第 N 周」。";
+  }
   // 上传自己的表时，装载层会按周派生 W1/W2…，这里的兜底把这类代号也换成人话，
   // 免得商家在按钮上看到「W3」这种只有开发看得懂的键名。
   function plabel(p) {
@@ -214,7 +245,6 @@
     var m = /^W(\d+)$/.exec(s);
     return m ? ("第" + Number(m[1]) + "周") : (s || "—");
   }
-  function phint(p) { return PERIOD_HINT[p] || ""; }
 
   /* ---------------------------------------------------------------- 登录态 */
   function loadState() {
@@ -233,12 +263,7 @@
       paintDash();
       paintData();
       paintSessions();
-      paintSuggest([
-        "为什么皮衣退货高？",
-        "主因是怎么变的？",
-        "能省多少钱？",
-        "我现在该改哪里？"
-      ]);
+      paintSuggest(samples());
       if (active().turns.length) renderSession(); else welcome();
       $("#sendBtn").disabled = !!active().busy;
       if (S.state.user.caps.indexOf("finance") >= 0) loadFinance();
@@ -247,13 +272,16 @@
 
   function paintChrome() {
     var st = S.state;
-    $("#shopName").textContent = st.store;
+    // 演示集自带招牌时用它（切到茶饮档案后不该还挂家纺的店名），否则用账号店名
+    $("#shopName").textContent = st.demo_store || st.store;
+    paintIndustry();
     $("#whoName").textContent = st.user.role_name + " · " + st.user.username;
     $("#avatar").textContent = st.user.role_name.charAt(0);
     var r = st.report || {};
     // 读数改成无边框小字后，两段之间靠竖线分隔，不需要再自带「单 / 退货」两遍单位
-    $("#dataPill").textContent = (r.rows || 0).toLocaleString() + " 单 / " + (r.returns || 0).toLocaleString() + " 退货";
-    $("#ragPill").textContent = "索引 " + (st.rag ? st.rag.docs.toLocaleString() : 0) + " 条差评";
+    $("#dataPill").textContent = (r.rows || 0).toLocaleString() + " 单 / " +
+      (r.returns || 0).toLocaleString() + " " + lb("problem");
+    $("#ragPill").textContent = "索引 " + (st.rag ? st.rag.docs.toLocaleString() : 0) + " 条评价";
     // 标题栏这一行最挤，「当前周期 / 对比基线」四个字省掉，靠竖线和小标题分层；
     // 完整口径仍挂在 title 上，评委问起来点一下就有。
     $("#stageSub").textContent = "当期 " + plabel(st.current) + " · 基线 " + plabel(st.baseline);
@@ -318,14 +346,15 @@
 
     var c1 = el("div", "dcard");
     var cmp = k.compare;
-    c1.appendChild(el("h4", null, "<span>退货率</span><span class='delta " +
+    c1.appendChild(el("h4", null, "<span>" + esc(lb("problem_rate")) + "</span><span class='delta " +
       (cmp ? (cmp.delta_pt > 0 ? "up" : "down") : "") + "'>" +
       (cmp ? (cmp.delta_pt > 0 ? "+" : "") + cmp.delta_pt.toFixed(2) + " pt 对基线" : "") + "</span>"));
     var bn = el("div", "big-num", k.return_rate.toFixed(1) + "<small>%</small>");
     c1.appendChild(bn);
     c1.appendChild(el("div", null,
       "<div style='font-size:12px;color:var(--muted);margin-top:2px'>" +
-      k.returns.toLocaleString() + " / " + k.orders.toLocaleString() + " 单退货</div>"));
+      k.returns.toLocaleString() + " / " + k.orders.toLocaleString() +
+      " 单" + esc(lb("problem")) + "</div>"));
     box.appendChild(c1);
 
     var c2 = el("div", "dcard");
@@ -334,10 +363,10 @@
     var cp = k.cost_profile;
     c2.appendChild(el("div", "kpi3", ""));
     var grid = el("div", "kpi3");
-    [["退回运费", cp.ship_cost], ["包装耗材", cp.pack_cost],
-     ["二次销售折价", cp.depr_cost], ["客服处理", cp.cs_cost]].forEach(function (p) {
+    [["cost_ship", cp.ship_cost], ["cost_pack", cp.pack_cost],
+     ["cost_depr", cp.depr_cost], ["cost_cs", cp.cs_cost]].forEach(function (p) {
       var row = el("div", "row");
-      row.appendChild(el("span", null, p[0]));
+      row.appendChild(el("span", null, lb(p[0])));
       row.appendChild(el("span", null, "¥" + p[1].toFixed(2) + " / 单"));
       grid.appendChild(row);
     });
@@ -381,9 +410,12 @@
     }
 
     var c5 = el("div", "dcard");
-    c5.appendChild(el("h4", null, "<span>高退货 SKU</span><span>当前周期</span>"));
+    c5.appendChild(el("h4", null, "<span>高" + esc(lb("problem")) + " " +
+      esc(lb("item")) + "</span><span>当前周期</span>"));
     var t2 = el("table", "tbl");
-    t2.innerHTML = "<thead><tr><th>商品</th><th style='text-align:right'>退货率</th><th style='text-align:right'>退货单</th></tr></thead>";
+    t2.innerHTML = "<thead><tr><th>" + esc(lb("item")) +
+      "</th><th style='text-align:right'>" + esc(lb("problem_rate")) +
+      "</th><th style='text-align:right'>" + esc(lb("problem_orders")) + "</th></tr></thead>";
     var tb2 = el("tbody");
     (st.products || []).slice(0, 5).forEach(function (p) {
       var tr = el("tr");
@@ -399,12 +431,13 @@
 
     if (st.ab) {
       var c6 = el("div", "dcard");
-      c6.appendChild(el("h4", null, "<span>第 7 周 A/B</span><span>实测</span>"));
+      c6.appendChild(el("h4", null, "<span>A/B 对照实验</span><span>实测</span>"));
       c6.appendChild(el("div", null,
         "<div style='display:flex;justify-content:space-between;font-size:12.5px;margin-bottom:6px'>" +
-        "<span>原话术 <b>" + st.ab.a.rate.toFixed(2) + "%</b></span>" +
-        "<span>加尺码提示 <b>" + st.ab.b.rate.toFixed(2) + "%</b></span></div>" +
-        "<div style='font-size:11.5px;color:var(--muted)'>该原因退货单 ÷ 该组总订单，" +
+        "<span>A 组（原方案） <b>" + st.ab.a.rate.toFixed(2) + "%</b></span>" +
+        "<span>B 组（改进后） <b>" + st.ab.b.rate.toFixed(2) + "%</b></span></div>" +
+        "<div style='font-size:11.5px;color:var(--muted)'>" +
+        esc(st.ab.reason_name || "") + "类" + esc(lb("problem_orders")) + " ÷ 该组总订单，" +
         "下降 " + Math.abs(st.ab.delta_pt).toFixed(2) + " 个点；各 " + st.ab.a.n + " 单</div>"));
       box.appendChild(c6);
     }
@@ -422,8 +455,10 @@
     d.appendChild(el("div", null,
       "<div style='font-size:13px;font-weight:500;margin-bottom:4px'>" + esc(r.source || "—") + "</div>" +
       "<div style='font-size:12px;color:var(--muted);line-height:1.9'>" +
-      "记录 " + (r.rows || 0).toLocaleString() + " 条 · 退货 " + (r.returns || 0).toLocaleString() + " 条<br>" +
-      "识别周期 " + (r.periods || []).length + " 个 · 商品 " + (r.products || 0) + " 个<br>" +
+      "记录 " + (r.rows || 0).toLocaleString() + " 条 · " + esc(lb("problem")) + " " +
+      (r.returns || 0).toLocaleString() + " 条<br>" +
+      "识别周期 " + (r.periods || []).length + " 个 · " + esc(lb("item")) + " " +
+      (r.products || 0) + " 个<br>" +
       "低置信样本 " + (r.low_conf || 0) + " 条 · 混因 " + (r.mixed || 0) + " 条" +
       (r.stored_at ? "<br>入库时间 " + esc(r.stored_at) : "") + "</div>"));
 
@@ -541,6 +576,134 @@
     }
   }
 
+  /* ---------------------------------------------------------------- 行业档案 */
+  // 换行业是「换一套解释口径」，不是换个皮肤：原因体系、整改建议、界面用词
+  // 全跟着换，数字一个不动。所以这里把「当前是哪一份、怎么定下来的」
+  // 直接摆在顶栏，点一下就换——商家不需要知道代码里有什么档案。
+  function paintIndustry() {
+    var st = S.state, ind = st.industry || {}, p = prof();
+    if (!$("#indName")) return;
+    $("#indName").textContent = industryName();
+    var by = ind.decided_by;
+    var how = by === "auto" ? "从数据自动识别，置信度 " +
+        (ind.confidence != null ? Number(ind.confidence).toFixed(2) : "—")
+      : by === "manual" ? "由你手动指定"
+      : by === "demo" ? "内置演示集自带"
+      : by === "fallback" ? "信号不足，退回通用档案"
+      : "当前会话沿用";
+    $("#indChip").title = how + (p.desc ? "\n" + p.desc : "");
+    var src = p.source;
+    $("#indSrc").textContent = src === "model" ? "含模型补全" :
+      src === "cache" ? "含缓存补全" : "";
+  }
+
+  function openIndustry() {
+    var mask = $("#indPanel");
+    mask.classList.add("show");
+    var body = $("#indBody");
+    body.innerHTML = "<div class='empty'>读取可选行业…</div>";
+    fetch("/api/dataset/industry").then(function (r) { return r.json(); })
+      .then(function (j) {
+        if (!j.ok) { body.innerHTML = "<div class='empty'>" + esc(j.error) + "</div>"; return; }
+        var d = j.data, cur = d.active.key, det = d.detected || {};
+        body.innerHTML = "";
+
+        var head = el("div", "ind-now");
+        head.appendChild(el("div", "ind-now-name", esc(d.active.name)));
+        head.appendChild(el("div", "ind-now-sub",
+          "原因体系 " + esc((d.active.reasons || []).length) + " 类 · " +
+          esc((d.active.reasons || []).slice(0, 4).map(function (x) { return x.name; }).join("、")) +
+          ((d.active.reasons || []).length > 4 ? "…" : "")));
+        if (det.evidence && det.evidence.length) {
+          head.appendChild(el("div", "ind-now-sub", "识别依据：" + esc(det.evidence.join("；"))));
+        }
+        if (d.active.note) head.appendChild(el("div", "ind-now-sub", esc(d.active.note)));
+        body.appendChild(head);
+
+        var list = el("div", "ind-list");
+        (d.options || []).forEach(function (o) {
+          var b = el("button", "ind-opt" + (o.key === cur ? " on" : ""));
+          b.type = "button";
+          b.innerHTML = "<b>" + esc(o.name) + "</b><span>" + esc(o.desc || "") + "</span>" +
+            "<i>" + esc((o.reasons || []).length) + " 类原因 · " + esc(srcCN(o.source)) + "</i>";
+          b.addEventListener("click", function () { switchIndustry(o.key, o.name); });
+          list.appendChild(b);
+        });
+        body.appendChild(list);
+
+        var foot = el("div", "ind-foot");
+        foot.appendChild(el("div", "ind-note",
+          "换档案只换「怎么解释」，指标仍从你上传的表里算，数字不会变。" +
+          "切过去会按新档案重算一遍归因（毫秒级），当前对话会重开。"));
+        var en = el("button", "small-btn", "让系统补全这个行业的知识");
+        en.type = "button";
+        en.title = "把这批数据的品名、类目、差评原文交给模型，归纳这个行业常见的问题与整改动作；只往现有原因体系上加词和动作，不换体系";
+        en.addEventListener("click", function () { enrichIndustry(en); });
+        foot.appendChild(en);
+        body.appendChild(foot);
+      })
+      .catch(function () { body.innerHTML = "<div class='empty'>读取失败</div>"; });
+  }
+
+  function switchIndustry(key, name) {
+    fetch("/api/dataset/industry", {
+      method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ key: key })
+    }).then(function (r) { return r.json(); })
+      .then(function (j) {
+        if (!j.ok) return toast(j.error || "切换失败", true);
+        afterDatasetSwap(j.data.state);
+        $("#indPanel").classList.remove("show");
+        toast("已切到「" + name + "」，归因已重算");
+      })
+      .catch(function () { toast("切换失败", true); });
+  }
+
+  function enrichIndustry(btn) {
+    btn.disabled = true;
+    btn.textContent = "正在补全…（要调一次模型）";
+    fetch("/api/dataset/industry/enrich", {
+      method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ force: false })
+    }).then(function (r) { return r.json(); })
+      .then(function (j) {
+        btn.disabled = false;
+        btn.textContent = "让系统补全这个行业的知识";
+        if (!j.ok) return toast(j.error || "没有可补的内容", true);
+        var e = j.data.enrich || {};
+        afterDatasetSwap(j.data.state);
+        $("#indPanel").classList.remove("show");
+        toast("补全生效：+" + (e.words || 0) + " 个关键词 / +" +
+          (e.actions || 0) + " 条整改动作（" +
+          (e.source === "cache" ? "本地缓存" : "模型") + "）");
+      })
+      .catch(function () {
+        btn.disabled = false;
+        btn.textContent = "让系统补全这个行业的知识";
+        toast("补全失败", true);
+      });
+  }
+
+  // 数据集换了（上传 / 换行业 / 补全）：状态整体刷新，对话重开。
+  // 不重开的话，旧对话里那些「占 41.9%」会继续挂在屏幕上，而它们属于
+  // 上一套原因体系——两套结论并存的界面，比不回答更误导。
+  function afterDatasetSwap(state) {
+    S.state = state;
+    S.period = state.current;
+    S.sessions = [];
+    paintChrome(); paintDash(); paintData(); paintSessions();
+    newSession(true);
+    // 开一个干净的开场白，而不是留一句「新任务已开始」——刚换完行业，
+    // 商家最想看到的是「现在这份数据的结论长什么样」。
+    active().turns = [];
+    renderSession();
+    welcome();
+    // 推荐问法也要跟着换。忘了这一步的话，切到奶茶店以后，
+    // 输入框下面还挂着「为什么皮衣退货高」——一眼就露馅。
+    paintSuggest(samples());
+    if (S.state.user.caps.indexOf("finance") >= 0) loadFinance();
+  }
+
   /* ---------------------------------------------------------------- 对话 */
   function welcome() {
     var st = S.state;
@@ -550,12 +713,15 @@
         "，对比基线 " + plabel(st.baseline) + "。主因在 " + (st.attribution[0] || {}).name +
         "，占 " + (st.attribution[0] || {}).share + "%。" },
       { t: "ul", v: [
-        "问「为什么皮衣退货高」，我会定位到具体 SKU，拆主因、给买家原话、给整改动作",
-        "问「主因怎么变的」，我从承运商、场次、类目结构里找出结构性变化，而不是套模板",
+        "问「为什么某个" + lb("item") + "的" + lb("problem") + "高」，我会定位到具体" +
+          lb("item_unit") + "，拆主因、给买家原话、给整改动作",
+        "问「主因怎么变的」，我从" + lb("carrier") + "、场次、类目结构里找出结构性变化，而不是套模板",
         "问「能省多少钱」，我按成本项拆开算，并给出回本周期",
         "右侧回执栏可以随时打开：看板、检索证据、数据集、本轮回执都在那儿"
       ] },
-      { t: "note", v: "没做过对照实验的原因，我不会给预估数字，只会标「待验证」。" }
+      { t: "note", v: "当前行业档案：「" + industryName() + "」，共 " +
+        ((prof().reasons || []).length || 0) + " 类原因。没做过对照实验的原因，" +
+        "我不会给预估数字，只会标「待验证」。" }
     ];
     var wrap = newTurn();
     blocks.forEach(function (b, i) {
@@ -1188,6 +1354,8 @@
 
   /* ---------------------------------------------------------------- 财务 */
   function loadFinance() {
+    if ($("#finTitleRate")) $("#finTitleRate").textContent = lb("problem_rate");
+    if ($("#finLblRate")) $("#finLblRate").textContent = lb("problem_rate");
     var q = new URLSearchParams();
     if (S.period) q.set("period", S.period);
     if ($("#iOrders").value) q.set("monthly_orders", $("#iOrders").value);
@@ -1219,7 +1387,8 @@
 
     var g = $("#finResults");
     g.innerHTML = "";
-    [["月节省", "¥" + Math.round(fin.monthly_saving).toLocaleString(), "减少 " + fin.saved_returns + " 单退货"],
+    [["月节省", "¥" + Math.round(fin.monthly_saving).toLocaleString(),
+      "减少 " + fin.saved_returns + " 单" + lb("problem")],
      ["月净收益", "¥" + Math.round(fin.monthly_net).toLocaleString(), "扣掉月投入"],
      ["回本周期", fin.payback_months != null ? fin.payback_months + " 月" : "—", "一次性投入回收"],
      ["净利率提升", fin.net_margin_gain_pt + " pt", "对 GMV 口径"]
@@ -1241,7 +1410,9 @@
     ct.innerHTML += b;
 
     var st = $("#sensTable");
-    var head = "<thead><tr><th>降幅</th><th>目标退货率</th><th>减少退货</th><th>月节省</th><th>月净收益</th><th>回本</th></tr></thead>";
+    var head = "<thead><tr><th>降幅</th><th>目标" + esc(lb("problem_rate")) +
+      "</th><th>减少" + esc(lb("problem")) + "</th><th>月节省</th>" +
+      "<th>月净收益</th><th>回本</th></tr></thead>";
     var body = "<tbody>";
     f.sensitivity.forEach(function (r) {
       var on = Math.abs(r.delta_pt - fin.delta_pt) < 0.06 ? " class='on'" : "";
@@ -1320,7 +1491,10 @@
     var url;
     if (kind === "finance") url = "/api/chart/finance.png?period=" + S.period;
     else if (kind === "cost") url = "/api/chart/cost.png?period=" + S.period;
-    else if (kind === "card") url = "/api/chart/card.png?reason=" + (reason || "SIZE");
+    else if (kind === "card") {
+      var topCode = (S.state.attribution && S.state.attribution[0] || {}).code;
+      url = "/api/chart/card.png?reason=" + encodeURIComponent(reason || topCode || "");
+    }
     else url = "/api/chart/attribution.png?period=" + S.period + "&kind=bar";
     $("#modalImg").src = url + "&_=" + Date.now();
     $("#modalDl").href = url;
@@ -1333,6 +1507,14 @@
 
   /* ---------------------------------------------------------------- 事件 */
   function bind() {
+    $("#indChip").addEventListener("click", openIndustry);
+    $("#indClose").addEventListener("click", function () {
+      $("#indPanel").classList.remove("show");
+    });
+    $("#indPanel").addEventListener("click", function (e) {
+      if (e.target.id === "indPanel") $("#indPanel").classList.remove("show");
+    });
+
     $("#logoutBtn").addEventListener("click", function () {
       fetch("/api/logout", { method: "POST" }).then(function () { location.href = "/login"; });
     });
@@ -1384,7 +1566,8 @@
         $("#chat").hidden = isFin;
         $("#finView").hidden = !isFin;
         // 输入框在任何视图下都留在原位，换页不换位置，也不夺走提问能力
-        $("#stageTitle").textContent = isFin ? "利润修复测算" : "退货诊断对话";
+        $("#stageTitle").textContent = isFin ? "利润修复测算"
+          : (lb("problem") + "诊断对话");
         if (isFin) loadFinance();
       });
     });
@@ -1412,7 +1595,9 @@
     });
 
     document.addEventListener("keydown", function (e) {
-      if (e.key === "Escape") $("#modal").classList.remove("show");
+      if (e.key !== "Escape") return;
+      $("#modal").classList.remove("show");
+      $("#indPanel").classList.remove("show");
     });
   }
 

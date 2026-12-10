@@ -96,6 +96,15 @@ class LearnedModel:
         self.temperature = float(z["temp"])
         self.gate = float(z["gate"]) if "gate" in z else GATE
         self.n_features = self.coef.shape[1]
+        # 这份模型是为哪个行业训的。老版本的 model.npz 里没有这个字段，
+        # 那时只有服装一套表，所以缺省就是 apparel。
+        meta = {}
+        try:
+            with open(META, "r", encoding="utf-8") as f:
+                meta = json.load(f) or {}
+        except Exception:  # noqa: BLE001
+            meta = {}
+        self.profile = str(meta.get("profile") or "apparel")
         self._spec: Dict[int, np.ndarray] = {}     # 每类的「特异性」权重表，按需算一次
 
     # ------------------------------------------------------------------ 推理
@@ -222,6 +231,8 @@ class LearnedModel:
 _LOCK = threading.Lock()
 _MODEL: Optional[LearnedModel] = None
 _TRIED = False
+#: 学习层没参与时的原因（行业不匹配 / 没模型 / 被开关关掉），由 get() 维护
+_SKIP_REASON = ""
 # ZY_MODEL=0 关掉学习层，整套系统退回纯规则。
 # 这不是调试开关放着好看：README 里「规则 97.4% / 两段式 100%」那组对比就是靠它
 # 在同一台机器、同一份数据上前后各跑一次得到的，别处复不出来的数字没资格写进文档。
@@ -229,19 +240,33 @@ _OFF = os.environ.get("ZY_MODEL", "1").strip().lower() in ("0", "off", "false", 
 
 
 def get() -> Optional[LearnedModel]:
-    global _MODEL, _TRIED
+    global _MODEL, _TRIED, _SKIP_REASON
     if _OFF:
+        _SKIP_REASON = "ZY_MODEL=0，强制纯规则"
         return None
-    if _MODEL is not None or _TRIED:
-        return _MODEL
-    with _LOCK:
-        if _MODEL is None and not _TRIED:
-            _TRIED = True
-            try:
-                _MODEL = LearnedModel()
-            except Exception:  # noqa: BLE001
-                _MODEL = None      # 没有模型文件、或版本不匹配 → 静默退回纯规则
+    if _MODEL is None and not _TRIED:
+        with _LOCK:
+            if _MODEL is None and not _TRIED:
+                _TRIED = True
+                try:
+                    _MODEL = LearnedModel()
+                except Exception:  # noqa: BLE001
+                    _MODEL = None      # 没有模型文件、或版本不匹配 → 静默退回纯规则
+
+    # 行业门控：这份模型是在某个行业的语料上训的，特征布局与标签空间都绑死那个行业。
+    # 换到奶茶店还用它，轻则特征错位抛异常，重则把「太甜」判成「色差」——
+    # 后者不报错、最难查，所以这里必须挡死，宁可退回纯规则。
+    if _MODEL is not None and _MODEL.profile != classifier.PROFILE_KEY:
+        _SKIP_REASON = (f"模型训练于「{_MODEL.profile}」，当前行业是「{classifier.PROFILE_KEY}」"
+                        f"，已退回纯规则")
+        return None
+    _SKIP_REASON = "" if _MODEL is not None else "未找到可用模型"
     return _MODEL
+
+
+def skip_reason() -> str:
+    """学习层为什么没参与。回执栏要如实显示，不能让人以为一直在用模型。"""
+    return _SKIP_REASON
 
 
 def available() -> bool:

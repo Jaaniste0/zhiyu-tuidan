@@ -18,7 +18,11 @@ data/accounts.json
 out/*.png
 out/*.csv
 out/*.log
+out/*.py
 !docs/screenshots/*.png
+
+# 行业知识补全的缓存：按输入指纹存，机器上重建即可，不进仓库
+data/industry_cache/
 
 .DS_Store
 Thumbs.db

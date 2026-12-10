@@ -3,7 +3,7 @@
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>智愈退单 · 商家端</title>
+<title>智愈 · 经营问题诊断</title>
 <link rel="stylesheet" href="{{ url_for('static', filename='app.css') }}">
 </head>
 <body>
@@ -11,7 +11,13 @@
 <div class="shell">
 
   <header class="topbar">
-    <div class="mark"><span class="mark-dot"></span>智愈退单</div>
+    <div class="mark"><span class="mark-dot"></span>智愈</div>
+    <button class="ind-chip" id="indChip" type="button"
+            title="当前行业档案。点一下可以换">
+      <span class="ind-dot"></span><span id="indName">—</span>
+      <span class="ind-src" id="indSrc"></span>
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor"><path d="m6 9 6 6 6-6"/></svg>
+    </button>
     <div class="shop" id="shopName">—</div>
     <div class="spacer"></div>
     <div class="meters">
@@ -62,7 +68,7 @@
 
     <main class="stage">
       <div class="stage-head" id="stageHead">
-        <h2 id="stageTitle">退货诊断对话</h2>
+        <h2 id="stageTitle">经营问题诊断</h2>
         <span class="sub" id="stageSub">—</span>
         <div class="spacer" style="flex:1"></div>
         <div class="seg" id="segPeriod"></div>
@@ -78,10 +84,10 @@
         <div class="fin-grid">
           <div>
             <div class="fin-card">
-              <h3>退货率下降多少，省多少</h3>
-              <div class="cap">拖动滑块改假设，右边数字立刻重算。基线取自当前周期真实退货数据。</div>
+              <h3><span id="finTitleRate">退货率</span>下降多少，省多少</h3>
+              <div class="cap">拖动滑块改假设，右边数字立刻重算。基线取自当前周期的真实数据。</div>
               <div class="slider-row">
-                <div class="lbl"><span>退货率下降</span><b id="lblDelta">—</b></div>
+                <div class="lbl"><span id="finLblRate">退货率</span><b id="lblDelta">—</b></div>
                 <input type="range" id="rDelta" min="0.5" max="10" step="0.1" value="5.3">
               </div>
               <div class="result-grid" id="finResults"></div>
@@ -89,7 +95,7 @@
 
             <div class="fin-card">
               <h3>成本项拆解</h3>
-              <div class="cap">单笔退货损耗按四项拆开算，不是拍一个「综合成本」。</div>
+              <div class="cap">单笔损耗按四项拆开算，不是拍一个「综合成本」。</div>
               <table class="sens" id="costTable"></table>
             </div>
 
@@ -133,8 +139,8 @@
                 <input class="mini-input" id="iMonthly" type="number" step="50">
               </div>
               <div style="font-size:11.5px;color:var(--muted);line-height:1.7">
-                一次性投入口径：拍摄尺码说明短视频 + 模特复测 + 详情页重做；
-                月度投入口径：主播话术复盘会 + 详情页维护。
+                一次性投入按你这次整改的实际开销填：素材重拍、页面改版、员工培训都算；
+                月度投入按持续发生的那部分填：复盘会、页面维护。留空则用默认估算。
               </div>
             </div>
 
@@ -153,7 +159,7 @@
       </div>
       <div class="composer" id="composer">
         <div class="composer-box">
-          <textarea id="input" rows="1" placeholder="问点什么，比如「为什么皮衣退货高」「主因怎么变的」「能省多少钱」"></textarea>
+          <textarea id="input" rows="1" placeholder="问点什么，比如「为什么这类问题最多」「主因怎么变的」「能省多少钱」"></textarea>
           <div class="composer-bar">
             <div class="suggest" id="suggest"></div>
             <div class="composer-actions">
@@ -191,7 +197,7 @@
       </div>
       <div class="drawer-body">
         <div class="panel on" id="p-dash"></div>
-        <div class="panel" id="p-ev"><div class="empty">还没有检索记录。在对话里问「看看差评原文」，或发一句带商品的提问。</div></div>
+        <div class="panel" id="p-ev"><div class="empty">还没有检索记录。在对话里问「看看原文」，或发一句带具体单品的提问。</div></div>
         <div class="panel" id="p-data"></div>
         <div class="panel" id="p-rc"><div class="empty">发一轮提问后，这里会显示这一轮调用了哪些工具、口径是什么。</div></div>
         <div class="panel" id="p-detail"><div class="empty">点回答里表格的任意一行，这里会展开这一条的子维度、买家原话、整改动作和效果依据。</div></div>
@@ -220,6 +226,19 @@
         </div>
       </div>
     </aside>
+  </div>
+</div>
+
+<div class="ind-mask" id="indPanel">
+  <div class="ind-modal">
+    <div class="ind-head">
+      <h3>行业档案</h3>
+      <span class="ind-head-sub">决定「怎么解释数据」，不影响「数据是多少」</span>
+      <button class="icon-btn" id="indClose" type="button" title="关闭">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor"><path d="M6 6l12 12M18 6L6 18"/></svg>
+      </button>
+    </div>
+    <div class="ind-body" id="indBody"></div>
   </div>
 </div>
 

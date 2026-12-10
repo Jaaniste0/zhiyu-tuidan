@@ -260,6 +260,34 @@ async function main() {
     }
   }
 
+  if (scenario === "industry") {
+    await ev(`document.getElementById('indChip').click()`, 1600);
+  }
+
+  if (scenario === "industryfood") {
+    // 直接点「餐饮茶饮」那一档，等它重算完归因，看界面是不是整套换了说法
+    await ev(`document.getElementById('indChip').click()`, 1600);
+    await ev(`(() => {
+      const b = Array.from(document.querySelectorAll('.ind-opt'))
+        .find(x => x.textContent.indexOf('餐饮茶饮') >= 0);
+      if (b) b.click();
+      return b ? 1 : 0;
+    })()`, 2600);
+  }
+
+  if (scenario === "foodchat") {
+    await ev(`document.getElementById('indChip').click()`, 1600);
+    await ev(`(() => {
+      const b = Array.from(document.querySelectorAll('.ind-opt'))
+        .find(x => x.textContent.indexOf('餐饮茶饮') >= 0);
+      if (b) b.click(); return 1;
+    })()`, 2800);
+    await ev(`(() => {
+      document.getElementById('input').value = '哪类差评最花钱';
+      document.getElementById('sendBtn').click(); return 1;
+    })()`, 3400);
+  }
+
   if (scenario === "fin") {
     await ev(`document.querySelector(".rail-btn[data-view='fin']").click()`, 1400);
   }

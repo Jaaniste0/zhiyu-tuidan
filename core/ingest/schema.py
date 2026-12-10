@@ -24,24 +24,30 @@ import pandas as pd
 FIELD_ALIASES: Dict[str, List[str]] = {
     "order_id": ["订单编号", "订单号", "子订单编号", "order_id", "orderno"],
     "order_time": ["下单时间", "支付时间", "订单创建时间", "order_time"],
-    "sku_id": ["商品id", "商品编号", "商家编码", "sku_id"],
-    "product_name": ["商品名称", "商品标题", "货品名称", "product_name"],
-    "cat1": ["一级类目", "类目", "主营类目", "cat1"],
-    "cat2": ["二级类目", "子类目", "叶子类目", "cat2"],
-    "amount": ["成交金额", "实付金额", "订单金额", "支付金额", "amount"],
-    "qty": ["购买数量", "数量", "件数", "qty"],
-    "is_return": ["是否退货", "是否退款", "退货标识", "is_return"],
-    "coarse_reason": ["退货原因", "退款原因", "售后原因", "退货理由", "coarse_reason"],
-    "review": ["评价内容", "评价", "评论内容", "买家评价", "review_text"],
-    "rating": ["评分", "星级", "评价星级", "rating"],
+    "sku_id": ["商品id", "商品编号", "商家编码", "sku_id", "产品id", "品项id"],
+    "product_name": ["商品名称", "商品标题", "货品名称", "product_name",
+                     "商品名", "菜品名称", "品项名称"],
+    "cat1": ["一级类目", "类目", "主营类目", "cat1", "品类", "大类"],
+    "cat2": ["二级类目", "子类目", "叶子类目", "cat2", "小类"],
+    "amount": ["成交金额", "实付金额", "订单金额", "支付金额", "amount", "订单实收"],
+    "qty": ["购买数量", "数量", "件数", "qty", "杯数", "份数"],
+    "is_return": ["是否退货", "是否退款", "退货标识", "是否差评", "是否投诉",
+                  "是否问题", "有差评", "is_return", "is_bad"],
+    "coarse_reason": ["退货原因", "退款原因", "售后原因", "退货理由",
+                      "差评原因", "问题原因", "投诉原因", "coarse_reason"],
+    "review": ["评价内容", "评价", "评论内容", "买家评价", "review_text", "评论"],
+    "rating": ["评分", "星级", "评价星级", "rating", "评价分数"],
     "has_image": ["是否带图", "带图", "有无图片", "has_image"],
-    "vendor": ["物流商", "快递公司", "承运商", "vendor"],
-    "campaign": ["直播场次", "场次", "直播场次名称", "campaign"],
-    "ship_cost": ["退货物流成本", "退货运费", "退回运费", "ship_cost"],
+    "vendor": ["物流商", "快递公司", "承运商", "vendor", "配送方", "配送商"],
+    "campaign": ["直播场次", "场次", "直播场次名称", "campaign",
+                 "门店活动", "活动名称", "营销活动"],
+    "ship_cost": ["退货物流成本", "退货运费", "退回运费", "配送费", "运费", "ship_cost",
+                  "配送成本"],
     "pack_cost": ["包装成本", "包装费", "包材成本", "pack_cost"],
-    "depr_cost": ["二次销售折价", "折价", "折损", "depr_cost"],
-    "cs_cost": ["客服处理成本", "客服成本", "售后人力成本", "cs_cost"],
-    "period": ["数据周期", "周期", "数据区间", "period"],
+    "depr_cost": ["二次销售折价", "折价", "折损", "退款金额", "赔付金额", "depr_cost",
+                  "重做成本", "报废成本", "重做报废成本", "重做/报废成本"],
+    "cs_cost": ["客服处理成本", "客服成本", "售后人力成本", "cs_cost", "客服工时成本"],
+    "period": ["数据周期", "周期", "数据区间", "period", "统计周期"],
     "ab_group": ["实验分组", "分组", "ab_group"],
 }
 
@@ -137,9 +143,13 @@ def clean(df0: pd.DataFrame) -> Tuple[pd.DataFrame, Dict, int]:
 
     # 成本列补齐：整列缺失按基线，个别空值也按基线。
     # 每一处都写进 notes，不静默处理。
+    # 补齐用的基线此刻还是「通用零售」口径；等识别出行业后，
+    # data_loader 会用该行业的成本结构覆盖一次（apply_cost_defaults）。
+    cost_filled: List[str] = []
     for col in ("ship_cost", "pack_cost", "depr_cost", "cs_cost"):
         if mapping.get(col) is None:
             df[col] = COST_FALLBACK[col]
+            cost_filled.append(col)
             notes.append(f"「{col}」列缺失，已按基线 {COST_FALLBACK[col]} 元/单补齐")
         else:
             blank = (df[col] == 0) & df["is_return"]
@@ -172,5 +182,36 @@ def clean(df0: pd.DataFrame) -> Tuple[pd.DataFrame, Dict, int]:
             df["period"] = "ALL"
 
     info = {"mapping": mapping, "missing": missing, "notes": notes,
-            "unknown_flag": unknown}
+            "unknown_flag": unknown, "cost_filled": cost_filled}
     return df, info, rows_in
+
+
+_COST_KEY = {"ship_cost": "ship", "pack_cost": "pack", "depr_cost": "depr", "cs_cost": "cs"}
+
+
+def apply_cost_defaults(df: pd.DataFrame, info: Dict, defaults: Dict[str, float],
+                        industry_name: str = "") -> Dict:
+    """识别出行业之后，把「按通用基线补齐」的成本列换成该行业的成本结构。
+
+    为什么必须换：服装的单笔退货损耗是「运费 + 折价」，奶茶店是「退款 + 重做」，
+    量级差一倍以上。沿用前者的基线，会让奶茶店的月节省被算成服装的数字。
+    只覆盖「本次确实由系统补齐」的那几列；商家自己填过的列一律不动。
+    """
+    filled = [c for c in (info.get("cost_filled") or []) if c in df.columns]
+    if not filled or not defaults:
+        return info
+    changed = []
+    for col in filled:
+        v = defaults.get(_COST_KEY.get(col, ""))
+        if v is None or v <= 0:
+            continue
+        df[col] = float(v)
+        changed.append(f"{_COST_KEY[col]}={v}")
+    if not changed:
+        return info
+    # 把「按通用基线补齐」那几行换成一句带行业名的说明，避免两套口径同时出现
+    info["notes"] = [n for n in info["notes"] if "已按基线" not in n]
+    info["notes"].append(
+        f"成本列缺失，已按「{industry_name or '本行业'}」的成本结构补齐："
+        + "、".join(changed) + "（元/单）")
+    return info

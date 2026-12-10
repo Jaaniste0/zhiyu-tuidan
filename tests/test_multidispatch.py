@@ -132,5 +132,7 @@ def test_ask_multi_receipt_and_numbering(agent):
     assert any(h.startswith("2 · ") for h in heads)
     # 回执里带得出延迟与置信度，前端要靠它渲染
     assert rc["latency_ms"] >= 0
-    assert 0 < rc["intent_confidence"] <= 5
+    # intent_confidence 是「命中强度」——关键词命中数 × 权重，不是 0–1 的概率。
+    # 上限随词表变，这里只验证它是个正数且没有异常放大。
+    assert 0 < rc["intent_confidence"] <= 20
     assert out["suggest"]

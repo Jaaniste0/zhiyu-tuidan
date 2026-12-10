@@ -20,7 +20,7 @@ from typing import Dict, List, Optional, Tuple
 import pandas as pd
 
 from core import advice as advice_mod
-from core import classifier, llm_client, metrics
+from core import classifier, industry, llm_client, metrics
 from core import multidispatch as multi
 
 PCT = lambda v: f"{v:.1f}%"
@@ -77,22 +77,22 @@ INTENTS: List[Tuple[str, List[str], float]] = [
     ("compare", ["变化", "变动", "怎么变", "为什么变", "变了", "对比", "比上", "之前", "上周",
                  "迁移", "转向", "以前", "趋势", "主因", "换成", "转成", "结构", "哪一期"], 2.4),
     ("advice", ["怎么改", "怎么办", "建议", "话术", "措施", "整改", "优化", "如何降", "怎么降",
-                "改进", "改哪", "该改", "先改", "动哪", "优先", "从哪下手"], 2.4),
-    ("evidence", ["原文", "证据", "差评", "评论", "举例", "抽样", "看看买家", "具体说"], 2.0),
+                "改进", "改哪", "该改", "先改", "动哪", "优先", "从哪下手",
+                # 「哪类最花钱」问的是「按损耗排个序」，rank_by_impact 正好答这个。
+                # 之前这条落到 evidence（因为句子里有「差评」），答成了一串无关原话。
+                "最花钱", "最费钱", "哪类最", "哪个最", "最大头", "占最多"], 2.4),
+    # 「差评」曾被放进 evidence 词表，结果奶茶店的「为什么差评这么多」被判成
+    # 「查证据」——因为「差评」是任何评价类问题都会出现的词，不指向具体意图。
+    # 现在只留真正指向「给我看原文」的说法。
+    ("evidence", ["原文", "证据", "原话", "评论", "举例", "抽样", "几条", "给我看",
+                  "具体说", "样本"], 2.0),
     ("why", ["为什么", "原因", "为啥", "怎么会", "哪来的", "归因"], 1.8),
     ("overview", ["整体", "情况", "看板", "概览", "现在", "最近", "怎么样", "多少"], 1.2),
 ]
 
-REASON_HINTS = {
-    "SIZE": ["尺码", "码数", "偏小", "偏大", "尺寸", "穿不进"],
-    "COLOR": ["色差", "颜色", "偏深", "偏浅", "打光"],
-    "SHED": ["掉毛", "浮毛", "毛领", "绒毛"],
-    "LOGISTICS": ["破损", "物流", "快递", "包装坏"],
-    "CRAFT": ["做工", "走线", "拉链", "瑕疵"],
-    "MATERIAL": ["材质", "手感", "成分", "克重"],
-    "DELAY": ["发货", "延迟", "时效"],
-    "MISSING": ["漏发", "少发", "配件"],
-}
+# 原因词典（「为什么太甜」里的「太甜」要落到哪个原因）不再写死在这里，
+# 改由行业档案的 lexicon 现算——见 StoreAgent._build_reason_hints。
+# 写死的版本只认得尺码、色差、掉毛，换成奶茶店就全瞎了。
 
 # --------------------------------------------------------------------- 范围判定
 # 「现在」「最近」「怎么样」这类词任何话题都会出现，单靠它们不足以说明
@@ -101,12 +101,15 @@ GENERIC_KW = {"现在", "最近", "怎么样", "多少", "情况", "整体", "�
               "为什么", "为啥", "原因", "怎么会", "怎么", "如何",
               "怎么办", "建议", "优化", "改进", "措施", "帮忙"}
 
+# 通用零售业务词：不分行业都用得上。行业专属的那批（服装「尺码/色差」、
+# 茶饮「太甜/冰块」）在档案的 domain_kw 里，构造 StoreAgent 时并进来，
+# 所以这一层不需要知道世界上有哪些行业。
 DOMAIN_KW = sorted(
     {k for _, kws, _ in INTENTS for k in kws if k not in GENERIC_KW}
-    | {k for kws in REASON_HINTS.values() for k in kws}
-    | {"退货", "退款", "订单", "商品", "这款", "那款", "单量", "店", "直播", "主播",
-       "买家", "客服", "售后", "换货", "数据", "周期", "这周", "上周", "本周",
-       "详情页", "尺码表", "生意", "经营", "销售", "业绩", "营业额", "gmv", "毛利"}
+    | {"订单", "店", "门店", "店铺", "卖家", "商家", "买家", "客户", "客服",
+       "售后", "投诉", "差评", "好评", "评价", "评分", "退款", "数据", "周期",
+       "这周", "上周", "本周", "生意", "经营", "销售", "业绩", "营业额",
+       "gmv", "毛利", "利润", "成本", "单量"}
 )
 
 # 短语级白名单。理由见 _intent() 里的注释：单词「整体」「情况」在 GENERIC_KW 里
@@ -176,16 +179,56 @@ def _grams(s: str, n: int = 2) -> set:
 
 
 class StoreAgent:
-    def __init__(self, df: pd.DataFrame, retriever, store_name: str = "海宁 · 许村家纺与皮革直播小店"):
+    def __init__(self, df: pd.DataFrame, retriever, store_name: Optional[str] = None):
         self.df = df
         self.rag = retriever
-        self.store = store_name
+        self.profile = industry.active()
+        self.store = store_name or f"示例商户 · {self.profile.name}"
         self.periods = _sort_periods([x for x in dict.fromkeys(df["period"].tolist()) if x])
         self.ab_periods = [x for x in self.periods if x.startswith("W7")]
         self.main_periods = [x for x in self.periods if not x.startswith("W7")]
         self.current = self.main_periods[-1] if self.main_periods else (self.periods[-1] if self.periods else "ALL")
         self.baseline = self.main_periods[0] if self.main_periods else self.current
         self.ab = metrics.ab_result(df)
+
+        # 下面三样都跟随行业档案，构造时算一次（档案在会话期内不会变，
+        # 变了就是换了数据集，agent 会重建）：
+        #   labels       界面用词：退货率 / 差评率，商品 / 菜品
+        #   domain_kw    判「这句话是不是在问本店的事」
+        #   reason_hints 「为什么太甜这么多」里的「太甜」要能落到某个原因上
+        self.labels = self.profile.labels
+        self.reason_hints = self._build_reason_hints()
+        # 范围判定的词 =  通用零售词 ∪ 档案声明的业务词 ∪ 各原因的高频词。
+        # 最后一项很关键：茶饮问「为什么太甜」时，「太甜」不在任何一份静态词表里，
+        # 只能从档案的原因词表拿——否则这句话会被判成越界。
+        self.domain_kw = sorted(set(DOMAIN_KW)
+                                | set(self.profile.domain_kw)
+                                | {w for ws in self.reason_hints.values() for w in ws})
+
+    def _build_reason_hints(self) -> Dict[str, List[str]]:
+        """从档案词表里挑出「能用来从问句里认出某个原因」的词。
+
+        只留 2 字以上的词：词表里有「沾」「紧」这种单字，放进问句匹配会把
+        「今天好紧张」误判成尺码问题。
+
+        上限给到 60 而不是 10，是因为按权重截断会把重要词挤掉——服装的
+        「尺码」在 SIZE 里排第 12 位（前面全是「偏小」「小一码」这类更具体的），
+        截到 10 个就听不出「尺码的差评原文」问的是哪一类了。词表本身只有
+        几十个词，全量匹配的代价可以忽略。
+        """
+        out: Dict[str, List[str]] = {}
+        for code, table in classifier.LEXICON.items():
+            words = sorted([w for w in table if isinstance(w, str) and 2 <= len(w) <= 6],
+                           key=lambda w: -table[w])[:60]
+            if words:
+                out[code] = words
+        return out
+
+    def _t(self, key: str) -> str:
+        """取界面用词。写成方法而不是常量，是因为换行业时 agent 会被重建，
+        但即便没重建，档案也是全局的，任何时刻读到的都是当前那一份。"""
+        return (self.profile.labels.get(key)
+                or self.profile.labels.get("problem") or key)
 
     # ------------------------------------------------------------------ 实体
     def _resolve_sku(self, q: str) -> Optional[dict]:
@@ -207,7 +250,7 @@ class StoreAgent:
 
     def _resolve_reason(self, q: str) -> Optional[str]:
         best, best_hit = None, 0
-        for code, kws in REASON_HINTS.items():
+        for code, kws in self.reason_hints.items():
             hit = sum(1 for k in kws if k in q)
             if hit > best_hit:
                 best, best_hit = code, hit
@@ -232,7 +275,7 @@ class StoreAgent:
         # 这里用短语而不是单词补回来：只有「整体情况」连在一起才算业务信号，
         # 单说「情况」仍然不算——否则「今天天气情况」又会漏进来。
         in_scope = (bool(sku or reason)
-                    or any(k in ql for k in DOMAIN_KW)
+                    or any(k in ql for k in self.domain_kw)
                     or any(k in ql for k in SCOPE_PHRASES))
         if not in_scope:
             kind = _chitchat_kind(ql)
@@ -349,7 +392,7 @@ class StoreAgent:
         """把一句话拆成若干独立问题。拆不出两个不同的意图就返回空。"""
         def has_signal(s: str) -> bool:
             sl = s.lower()
-            return any(k in sl for k in DOMAIN_KW)
+            return any(k in sl for k in self.domain_kw)
 
         parts = multi.split_clauses(q, has_signal)
         if len(parts) < 2:
@@ -426,13 +469,19 @@ class StoreAgent:
         return [h(f"{no} · 第 {no} 问")] + out
 
     def _suggest(self, intent: str, sku, reason) -> List[str]:
-        base = ["为什么这款退货高？", "主因是怎么变的？", "能省多少钱？", "我现在该改哪里？"]
+        # 推荐问法整包跟着档案走：服装问「为什么皮衣退货高」，茶饮问
+        # 「为什么差评里太甜最多」。写死一套的话，奶茶店点开就是别人的问题。
+        base = list(self.profile.samples) or [
+            f"为什么这款{self._t('problem')}高？", "主因是怎么变的？",
+            "能省多少钱？", "我现在该改哪里？",
+        ]
         if intent in ("chat", "offtopic"):
-            return base
+            return base[:4]
         if sku:
-            base.insert(0, f"{sku['cat2']}的差评原文给我看几条")
+            base.insert(0, f"{sku['cat2']}的{self._t('problem')}原文给我看几条")
         if intent == "finance":
-            base = ["利润率能提升多少？", "话术改造怎么落地？", "回本要多久？"]
+            base = [f"{self._t('problem_rate')}降 3 个点能多赚多少？",
+                    "整改动作怎么落地？", "回本要多久？"]
         return base[:4]
 
     # ------------------------------------------------------------------ 行级详情
@@ -453,7 +502,7 @@ class StoreAgent:
         row = next((r for r in metrics.attribution(self.df, per) if r["code"] == code), None)
         name = classifier.REASON_DEFS.get(code, {}).get("name", code)
         if not row:
-            return {"title": name, "blocks": [p(f"{pcn(per)}没有归到「{name}」的退货单。")]}
+            return {"title": name, "blocks": [p(f"{pcn(per)}没有归到「{name}」的{self._t('problem_orders')}。")]}
 
         base = next((r for r in metrics.attribution(self.df, self.baseline)
                      if r["code"] == code), None)
@@ -462,8 +511,8 @@ class StoreAgent:
         blocks = [
             h(f"{name} · {pcn(per)}"),
             chips([
-                ("退货单", f"{row['count']} 单", "slate"),
-                ("占退货总数", PCT(row["share"]), "amber"),
+                (self._t("problem_orders"), f"{row['count']} 单", "slate"),
+                (f"占{self._t('problem')}总数", PCT(row["share"]), "amber"),
                 ("损耗", MONEY(row["loss"]), "rose"),
                 ("平均置信度", f"{row['avg_conf']:.2f}", "teal"),
             ]),
@@ -479,7 +528,7 @@ class StoreAgent:
                 [[x["subtype"], str(x["count"]), PCT(x["share_in_label"])] for x in subs],
             ))
 
-        hits = self.rag.search(f"{name} 差评 原因", topk=3, period=per, label=code) if self.rag else []
+        hits = self.rag.search(f"{name} {self._t('problem')}", topk=3, period=per, label=code) if self.rag else []
         if hits:
             blocks.append(h("买家原话（混合检索召回）"))
             for hh in hits[:3]:
@@ -509,7 +558,7 @@ class StoreAgent:
                         & (self.df["归因"] == code) & (self.df["归因子类"] == subtype)]
         if scope.empty:
             return {"title": f"{name} · {subtype}",
-                    "blocks": [p(f"{pcn(per)}没有落在这个子维度的退货单。")]}
+                    "blocks": [p(f"{pcn(per)}没有落在这个子维度的{self._t('problem_orders')}。")]}
 
         loss = float(scope["单均损耗"].sum())
         blocks = [
@@ -528,9 +577,9 @@ class StoreAgent:
             blocks.append(quote(str(r["review"]), f"{r['product_name']} · 置信度 {r['置信度']:.2f}"))
         blocks.append(h("画像"))
         blocks.append(kv([
-            ("涉及商品", f"{scope['sku_id'].nunique()} 个 SKU"),
-            ("主要商品", str(scope["product_name"].value_counts().index[0])),
-            ("物流商", str(scope["vendor"].value_counts().index[0]) if scope["vendor"].any() else "—"),
+            (f"涉及{self._t('item')}", f"{scope['sku_id'].nunique()} 个{self._t('item_unit')}"),
+            (f"主要{self._t('item')}", str(scope["product_name"].value_counts().index[0])),
+            (self._t("carrier"), str(scope["vendor"].value_counts().index[0]) if scope["vendor"].any() else "—"),
             ("带图比例", PCT(float(scope["has_image"].astype(str).isin(["是", "1", "True"]).mean() * 100))),
         ]))
         return {"title": f"{subtype}", "blocks": blocks,
@@ -543,22 +592,23 @@ class StoreAgent:
         attr = metrics.attribution(self.df, per)
         top = attr[0] if attr else None
         blocks = [
-            h(f"{pcn(per)}退货诊断"),
+            h(f"{pcn(per)}{self._t('problem')}诊断"),
             chips([
-                ("退货率", PCT(k["return_rate"]), "amber"),
-                ("退货订单", f"{k['returns']} 单", "slate"),
+                (self._t("problem_rate"), PCT(k["return_rate"]), "amber"),
+                (self._t("problem_orders"), f"{k['returns']} 单", "slate"),
                 ("预估利润损耗", MONEY(k["loss"]), "rose"),
-                ("单笔损耗", f"{k['loss_per_return']:.1f} 元", "teal"),
+                (self._t("loss"), f"{k['loss_per_return']:.1f} 元", "teal"),
             ]),
-            p(f"本期共 {k['orders']} 单，退货 {k['returns']} 单。"
-              + (f"相比 {pcn(self.baseline)}退货率 {PCT(k['compare']['return_rate'])}，"
+            p(f"本期共 {k['orders']} 单，{self._t('problem')} {k['returns']} 单。"
+              + (f"相比 {pcn(self.baseline)}{self._t('problem_rate')} "
+                 f"{PCT(k['compare']['return_rate'])}，"
                  f"变化 {k['compare']['delta_pt']:+.2f} 个百分点。" if k.get("compare") else "")),
         ]
         if attr:
-            blocks.append(h("退货原因归因"))
+            blocks.append(h(f"{self._t('reason')}归因"))
             rows5 = attr[:5]
             blocks.append(table(
-                ["原因", "退货单", "占退货比", "损耗"],
+                ["原因", self._t("problem_orders"), f"占{self._t('problem')}比", "损耗"],
                 [[r["name"], str(r["count"]), PCT(r["share"]), MONEY(r["loss"])] for r in rows5],
                 items=[{"kind": "reason", "code": r["code"]} for r in rows5],
             ))
@@ -567,51 +617,55 @@ class StoreAgent:
         tools = [{"name": "metrics.kpi", "detail": f"period={per}", "rows": k["orders"]},
                  {"name": "metrics.attribution", "detail": f"groupby=归因, period={per}", "rows": k["returns"]}]
         return blocks, self._receipt("overview", tools, f"{pcn(per)}全部订单 {k['orders']} 单",
-                                    formula=["退货率 = 退货订单 ÷ 总订单", "损耗 = Σ(退回运费+包装+折价+客服)"])
+                                    formula=[f"{self._t('problem_rate')} = "
+                                             f"{self._t('problem_orders')} ÷ 总订单",
+                                             "损耗 = Σ(退回运费+包装+折价+客服)"])
 
     # ------------------------------------------------------------------ 范围外
     # 这两条不查数据、不调工具，存在的意义是「别硬答」。
     # 一个把天气问题答成退货率的系统，评委问三句就露馅。
     def _ans_chat(self, q, sku, reason, period):
         kind = _chitchat_kind((q or "").lower())
+        who = f"「{self.profile.name}」{self._t('problem')}诊断助手"
         if kind == "thanks":
             blocks = [
                 h("不客气"),
                 p("需要接着看数据随时叫我。这轮的数据都还在，不用重新上传。"),
-                ul(["为什么皮衣退货高？", "主因是怎么变的？", "能省多少钱？"]),
+                ul(list(self.profile.samples)[:3]),
             ]
         elif kind == "bye":
             blocks = [p("好，随时回来。数据和你上传的表都还留着。")]
         elif kind == "identity":
             blocks = [
-                h("我是这家店的退货诊断助手"),
-                p("名字叫智愈退单。不是通用助手，只做一件事：把你上传的订单评价表变成"
-                  "「哪个商品退货高、高在哪一条、改哪里最省」这三句话。"),
+                h(f"我是{who}"),
+                p(f"名字叫智愈。不是通用助手，只做一件事：把你上传的订单评价表变成"
+                  f"「哪个{self._t('item')}{self._t('problem')}高、高在哪一条、改哪里最省」"
+                  f"这三句话。"),
                 p("具体能回答这些："),
-                ul(["为什么这款退货高？", "主因是怎么变的？", "能省多少钱？",
-                    "我现在该改哪里？", "看看尺码的差评原文"]),
-                note("回答只依据你上传的数据表，不联网，也不做没有数据支撑的推测。"),
+                ul(list(self.profile.samples)[:5]),
+                note(f"诊断结论只依据你上传的数据表。当前行业档案是「{self.profile.name}」，"
+                     f"换成别的行业，原因体系和整改建议整套跟着换，数字不变。"),
             ]
         else:
             blocks = [
                 h("你好"),
-                p("我是这家店的退货诊断助手。你问什么，我就去查这张表，"
-                  "查到什么说什么；查不到的直接告诉你查不到。"),
+                p(f"我是{who}。你问什么，我就去查这张表，"
+                  f"查到什么说什么；查不到的直接告诉你查不到。"),
                 p("常见问法："),
-                ul(["为什么这款退货高？", "主因是怎么变的？", "能省多少钱？",
-                    "我现在该改哪里？", "第 7 周的话术有效吗？"]),
+                ul(list(self.profile.samples)[:4]),
             ]
         return blocks, self._receipt("chat", [], "闲聊 · 未调用任何工具")
 
     def _ans_offtopic(self, q, sku, reason, period):
+        n = len(classifier.REASON_ORDER)
         blocks = [
             h("这个问题我答不了"),
-            p("我只做本店的退货诊断：读你上传的订单评价表，算清退货率和损耗，"
-              "把每条差评归到九类原因，再给出改哪句话、改哪个页面的建议。"
+            p(f"我只做本店的{self._t('problem')}诊断：读你上传的订单评价表，算清"
+              f"{self._t('problem_rate')}和损耗，把每一条归到 {n} 类原因，"
+              f"再给出改哪句话、改哪个环节的建议。"
               "天气、股票、写文案、写代码这些我手上没有数据，也不会凭印象编一个答案。"),
             p("如果你要问的是店里的事，换个说法我再试一次。常见问法："),
-            ul(["为什么皮衣退货高？", "主因是怎么变的？", "能省多少钱？",
-                "我现在该改哪里？", "看看尺码的差评原文"]),
+            ul(list(self.profile.samples)[:4]),
             note("我的回答只依据你上传的数据表；没有数据支撑的问题，我不会给结论。"
                  "也可以直接点输入框里的推荐问题。"),
         ]
@@ -635,19 +689,20 @@ class StoreAgent:
         top = attr[0] if attr else None
 
         blocks = [
-            h(f"「{sku['name']}」为什么退货高"),
+            h(f"「{sku['name']}」为什么{self._t('problem')}高"),
             chips([
-                ("该款退货率", PCT(rate), "amber"),
-                ("店铺均值", PCT(store_rate), "slate"),
+                (f"该{self._t('item')}{self._t('problem_rate')}", PCT(rate), "amber"),
+                (f"{self._t('store')}均值", PCT(store_rate), "slate"),
                 ("高出", f"{rate - store_rate:+.1f} pt", "rose"),
-                ("退货单", f"{len(ret)} / {len(g)}", "teal"),
+                (self._t("problem_orders"), f"{len(ret)} / {len(g)}", "teal"),
             ]),
-            p(f"{pcn(per)}这款出了 {len(g)} 单，退回 {len(ret)} 单。"
-              f"损耗落在 {MONEY(ret['单均损耗'].sum())}。"),
+            p(f"{pcn(per)}它出了 {len(g)} 单，其中 {len(ret)} 单"
+              f"{self._t('problem')}。损耗落在 {MONEY(ret['单均损耗'].sum())}。"),
         ]
         if attr:
             blocks.append(kv([(f"{r['name']}", f"{r['count']} 单 · {PCT(r['share'])}") for r in attr[:4]]))
-            blocks.append(p(f"主因是「{top['name']}」，占这款退货的 {PCT(top['share'])}。"))
+            blocks.append(p(f"主因是「{top['name']}」，占它{self._t('problem')}"
+                            f"的 {PCT(top['share'])}。"))
         if subs:
             focus = [s for s in subs if top and s["label"] == top["code"]][:3]
             if focus:
@@ -676,7 +731,10 @@ class StoreAgent:
                  {"name": "metrics.subtype_split", "detail": "groupby=归因子类", "rows": len(subs)},
                  {"name": "rag.search", "detail": f"query={sku['cat2']}, sku={sku['sku_id']}", "rows": len(ev)}]
         return blocks, self._receipt("why", tools, f"{sku['name']} · {pcn(per)} {len(g)} 单",
-                                    evidence=ev, formula=["该款退货率 = 该款退货单 ÷ 该款订单"])
+                                    evidence=ev,
+                                    formula=[f"该{self._t('item')}{self._t('problem_rate')} = "
+                                             f"该{self._t('item')}{self._t('problem_orders')} ÷ "
+                                             f"该{self._t('item')}订单"])
 
     def _why_reason(self, reason, period):
         per = period or self.current
@@ -690,8 +748,8 @@ class StoreAgent:
         blocks = [h(f"「{classifier.REASON_DEFS[reason]['name']}」为什么这么多")]
         if row:
             blocks.append(chips([
-                ("占退货比", PCT(row["share"]), "violet"),
-                ("退货单", f"{row['count']} 单", "slate"),
+                (f"占{self._t('problem')}比", PCT(row["share"]), "violet"),
+                (self._t("problem_orders"), f"{row['count']} 单", "slate"),
                 ("损耗", MONEY(row["loss"]), "rose"),
                 ("较基期", f"{delta['delta_pt']:+.1f} pt" if delta else "—", "amber"),
             ]))
@@ -721,10 +779,15 @@ class StoreAgent:
         vb = self.df[self.df["period"] == b]["vendor"].value_counts()
         ca = self.df[self.df["period"] == a]["campaign"].value_counts()
         cb = self.df[self.df["period"] == b]["campaign"].value_counts()
-        app_a = (self.df[(self.df["period"] == a) & (self.df["cat1"] == "服饰")].shape[0]
+        # 类目结构变化用「本期最大的一级类目」来看，而不是写死「服饰」——
+        # 换成奶茶店，一级类目是「饮品/小食」，硬编码的那一行永远是 0%。
+        top_cat_vc = self.df[self.df["period"] == b]["cat1"].value_counts()
+        top_cat = str(top_cat_vc.index[0]) if len(top_cat_vc) else ""
+        cat_a = (self.df[(self.df["period"] == a) & (self.df["cat1"] == top_cat)].shape[0]
                  / max(1, len(self.df[self.df["period"] == a])) * 100)
-        app_b = (self.df[(self.df["period"] == b) & (self.df["cat1"] == "服饰")].shape[0]
+        cat_b = (self.df[(self.df["period"] == b) & (self.df["cat1"] == top_cat)].shape[0]
                  / max(1, len(self.df[self.df["period"] == b])) * 100)
+        rate_delta = (cmp_["kpi_to"]["return_rate"] - cmp_["kpi_from"]["return_rate"])
 
         blocks = [h(f"主因迁移：{pcn(a)} → {pcn(b)}")]
         if cmp_["shifted"]:
@@ -739,19 +802,25 @@ class StoreAgent:
             items=[{"kind": "reason", "code": r["code"]} for r in rows6],
         ))
         blocks.append(h("为什么变了（从数据里找的结构性变化）"))
-        blocks.append(ul([
-            f"承运商：{pcn(a)}主力 {va.index[0] if len(va) else '—'} → {pcn(b)}主力 {vb.index[0] if len(vb) else '—'}",
-            f"直播场次：{pcn(a)}「{ca.index[0] if len(ca) else '—'}」 → {pcn(b)}「{cb.index[0] if len(cb) else '—'}」",
-            f"服饰订单占比：{PCT(app_a)} → {PCT(app_b)}",
-            f"退货率：{PCT(cmp_['kpi_from']['return_rate'])} → {PCT(cmp_['kpi_to']['return_rate'])}"
-            f"（{cmp_['kpi_to']['return_rate'] - cmp_['kpi_from']['return_rate']:+.2f} pt）",
-        ]))
+        shifts = [
+            f"{self._t('carrier')}：{pcn(a)}主力 {va.index[0] if len(va) else '—'} → "
+            f"{pcn(b)}主力 {vb.index[0] if len(vb) else '—'}",
+            f"场次/活动：{pcn(a)}「{ca.index[0] if len(ca) else '—'}」 → "
+            f"{pcn(b)}「{cb.index[0] if len(cb) else '—'}」",
+            f"{self._t('problem_rate')}：{PCT(cmp_['kpi_from']['return_rate'])} → "
+            f"{PCT(cmp_['kpi_to']['return_rate'])}（{rate_delta:+.2f} pt）",
+        ]
+        # 只有一个一级类目时（奶茶店常见）这一行永远是 100% → 100%，纯噪声，删掉。
+        if self.df["cat1"].nunique() > 1 and top_cat:
+            shifts.insert(2, f"「{top_cat}」类目订单占比：{PCT(cat_a)} → {PCT(cat_b)}")
+        blocks.append(ul(shifts))
         if cmp_["biggest_drop"] and cmp_["biggest_rise"]:
             blocks.append(p(
                 f"降得最狠的是「{cmp_['biggest_drop']['name']}」{cmp_['biggest_drop']['delta_pt']:+.1f} pt，"
                 f"涨得最多的是「{cmp_['biggest_rise']['name']}」{cmp_['biggest_rise']['delta_pt']:+.1f} pt。"
-                f"这说明上一轮的包装整改确实生效了，但退货总量并没有跟着下来——"
-                f"问题从「运损」换成了「预期」，性质完全不同：前者靠供应链，后者靠话术和详情页。"
+                f"一降一升说明问题结构在换，而不是整体好转——"
+                f"{self._t('problem_rate')}本身只动了 {rate_delta:+.2f} 个百分点，"
+                f"所以动作要落在新冒头的那一类上，别再加固已经压下去的那一类。"
             ))
         tools = [{"name": "metrics.compare_periods", "detail": f"{a} vs {b}", "rows": self.df[self.df["period"].isin([a, b])].shape[0]},
                  {"name": "pandas.groupby", "detail": "vendor / campaign / cat1 结构对比", "rows": 3}]
@@ -763,7 +832,8 @@ class StoreAgent:
         attr = metrics.attribution(self.df, per)
         ranked = advice_mod.rank_by_impact(attr, limit=3)
         blocks = [h("按「省多少钱」排的整改优先级")]
-        blocks.append(note("排序口径：该原因占退货比 × 该原因损耗，而不是占比最大者优先。"))
+        blocks.append(note(f"排序口径：该原因占{self._t('problem')}比 × 该原因损耗，"
+                           f"而不是占比最大者优先。"))
         for i, r in enumerate(ranked, 1):
             ad = advice_mod.for_reason(r["code"], self.ab)
             blocks.append(h(f"{i}. {r['name']}（可回收损耗 {MONEY(r['impact'])}，占全部损耗 {PCT(r['impact_share'])}）"))
@@ -786,10 +856,15 @@ class StoreAgent:
         fin = metrics.finance_model(self.df, per, delta)
         verdict = metrics.business_verdict(fin, self.ab)
         blocks = [h("利润修复测算（财务闭环）")]
-        blocks.append(note("测算基于本店第 7 周 A/B 实测降幅，未做实验的部分不纳入。"))
+        if self.ab:
+            blocks.append(note(f"测算基于本店「{self.ab['label']}」的实测降幅 {delta:.1f} pt，"
+                               f"没有实验支撑的部分不纳入。"))
+        else:
+            blocks.append(note(f"本店没有对照实验，降幅按 {delta:.1f} pt 的保守假设测算，"
+                               f"属于情景推演而不是实测结论。"))
         blocks.append(chips([
-            ("基线退货率", PCT(fin["baseline_rate"]), "amber"),
-            ("目标退货率", PCT(fin["target_rate"]), "teal"),
+            (f"基线{self._t('problem_rate')}", PCT(fin["baseline_rate"]), "amber"),
+            (f"目标{self._t('problem_rate')}", PCT(fin["target_rate"]), "teal"),
             ("月节省", MONEY(fin["monthly_saving"]), "rose"),
             ("月净收益", MONEY(fin["monthly_net"]), "violet"),
         ]))
@@ -797,11 +872,11 @@ class StoreAgent:
         blocks.append(table(
             ["成本项", "单笔均值", "月节省"],
             [[n, f"{fin['unit_cost'][f]:.2f} 元", MONEY(fin["saving_detail"][f])]
-             for f, n, _ in metrics.COST_FIELDS]
+             for f, n, _ in metrics.cost_fields()]
             + [["合计", f"{fin['unit_cost']['total']:.2f} 元", MONEY(fin["monthly_saving"])]],
         ))
         blocks.append(kv([
-            ("月减少退货单", f"{fin['saved_returns']:.0f} 单"),
+            (f"月减少{self._t('problem_orders')}", f"{fin['saved_returns']:.0f} 单"),
             ("一次性投入", MONEY(fin["invest_onetime"])),
             ("月运营投入", MONEY(fin["invest_monthly"])),
             ("回本周期", f"{fin['payback_months']} 个月" if fin["payback_months"] else "无法回本"),
@@ -817,24 +892,38 @@ class StoreAgent:
 
     def _ans_ab(self, q, sku, reason, period):
         if not self.ab:
-            return [p("当前数据集里没有 A/B 分组数据（需要「实验分组」列包含 A/B 两组）。")], \
+            return [p(f"当前数据集里没有可用的对照实验（需要周期含 W7A / W7B 两组，"
+                      f"且当前行业档案声明了实验针对的原因）。")], \
                    self._receipt("ab", [], "无")
         ab = self.ab
+        reason_name = ab.get("reason_name") or self._t("reason")
+        # 区间不重叠才敢说「不是噪声」。重叠时说明样本还不够，结论必须留活口，
+        # 不然一个 200 单的实验会被说成铁证。
+        lo_b, hi_b = ab["b"]["ci"]
+        lo_a, hi_a = ab["a"]["ci"]
+        separated = hi_b < lo_a or hi_a < lo_b
         blocks = [h(ab["label"])]
         blocks.append(p(f"假设：{ab['hypothesis']}"))
         blocks.append(table(
-            ["分组", "订单", "尺码原因退货单", "该原因退货率", "95% 区间"],
-            [["A 原话术", str(ab["a"]["n"]), str(ab["a"]["k"]), PCT(ab["a"]["rate"]),
-              f"{ab['a']['ci'][0]}% ~ {ab['a']['ci'][1]}%"],
-             ["B 新增尺码提示", str(ab["b"]["n"]), str(ab["b"]["k"]), PCT(ab["b"]["rate"]),
-              f"{ab['b']['ci'][0]}% ~ {ab['b']['ci'][1]}%"]],
+            ["分组", "订单", f"{reason_name}类{self._t('problem_orders')}",
+             f"该类{self._t('problem_rate')}", "95% 区间"],
+            [["A 组（原方案）", str(ab["a"]["n"]), str(ab["a"]["k"]), PCT(ab["a"]["rate"]),
+              f"{lo_a}% ~ {hi_a}%"],
+             ["B 组（改进后）", str(ab["b"]["n"]), str(ab["b"]["k"]), PCT(ab["b"]["rate"]),
+              f"{lo_b}% ~ {hi_b}%"]],
         ))
-        blocks.append(p(f"B 组比 A 组低 {abs(ab['delta_pt'])} 个百分点。"
-                        f"两组各 {ab['a']['n']} 单，这个量级下差额不是噪声。"))
-        blocks.append(note("口径：该原因退货单 ÷ 该组总订单，分母用总订单而非退货单，"
-                           "避免「退货总量下降」把份额变化掩盖掉。区间用 Wilson 法。"))
-        tools = [{"name": "metrics.ab_result", "detail": "W7A vs W7B, Wilson CI", "rows": ab["a"]["n"] + ab["b"]["n"]}]
-        return blocks, self._receipt("ab", tools, "第 7 周 A/B 两组", extra={"ab": ab})
+        blocks.append(p(f"B 组比 A 组{'低' if ab['delta_pt'] < 0 else '高'} "
+                        f"{abs(ab['delta_pt'])} 个百分点，两组各 {ab['a']['n']} / {ab['b']['n']} 单。"
+                        + ("两组的 95% 区间不重叠，这个差额不是抽样波动。"
+                           if separated else
+                           "但两组 95% 区间有重叠，样本量还不足以断言差值稳定——"
+                           "可以再跑两周，或者把结论当方向而不是结论用。")))
+        blocks.append(note(f"口径：该原因{self._t('problem_orders')} ÷ 该组总订单，"
+                           f"分母用总订单而非{self._t('problem_orders')}，"
+                           f"避免「总量下降」把份额变化掩盖掉。区间用 Wilson 法。"))
+        tools = [{"name": "metrics.ab_result", "detail": "W7A vs W7B, Wilson CI",
+                  "rows": ab["a"]["n"] + ab["b"]["n"]}]
+        return blocks, self._receipt("ab", tools, "A/B 两组对比", extra={"ab": ab})
 
     def _ans_evidence(self, q, sku, reason, period):
         query = q
@@ -857,37 +946,64 @@ class StoreAgent:
 
     def _ans_dataset(self, q, sku, reason, period):
         rep = getattr(self, "report", None) or {}
+        ind = rep.get("industry") or {}
+        n_reason = len(classifier.REASON_ORDER)
         blocks = [h("数据来源与口径")]
         blocks.append(ul([
-            f"样本：{rep.get('rows', len(self.df))} 条订单评价记录，其中退货 {rep.get('returns', int(self.df['is_return'].sum()))} 条",
+            f"样本：{rep.get('rows', len(self.df))} 条订单评价记录，其中"
+            f"{self._t('problem')} {rep.get('returns', int(self.df['is_return'].sum()))} 条",
             f"周期：{'、'.join(pcn(x) for x in self.periods)}",
-            f"商品：{self.df['sku_id'].nunique()} 个 SKU，覆盖 { '、'.join(sorted(set(self.df['cat2']))[:6]) }",
-            f"字段：订单编号、下单时间、商品、成交金额、是否退货、平台退货原因、评价原文、成本拆解",
+            f"{self._t('item')}：{self.df['sku_id'].nunique()} 个{self._t('item_unit')}，"
+            f"覆盖 {'、'.join(sorted(set(self.df['cat2'].astype(str)))[:6])}",
+            "字段：订单编号、下单时间、品名、成交金额、是否"
+            f"{self._t('problem')}、平台粗原因、评价原文、成本拆解",
+        ]))
+        blocks.append(h("行业档案"))
+        blocks.append(kv([
+            ("当前行业", f"{self.profile.name}（{self.profile.short}）"),
+            ("怎么定的", {
+                "auto": "从上传的表里自动识别（品名、类目、评价正文三类信号加权）",
+                "manual": "你手动指定的",
+                "demo": "用的是内置演示集",
+                "fallback": "信号不足，退回通用零售档案",
+            }.get(ind.get("decided_by") or "", "当前会话沿用的档案")),
+            ("置信度", f"{ind['confidence']:.2f}" if isinstance(ind.get("confidence"), (int, float)) else "—"),
+            ("原因体系", f"{n_reason} 类 · " + "、".join(
+                classifier.REASON_DEFS[c]["name"] for c in classifier.REASON_ORDER[:4])
+                + ("…" if n_reason > 4 else "")),
         ]))
         blocks.append(h("平台粗标签 → Agent 细归因"))
-        blocks.append(p("平台导出只有「七天无理由 / 质量问题 / 描述不符 / 物流问题」这一层粗原因，"
-                        "颗粒度不够指导动作。Agent 在此之上把评价原文归到 9 类细原因，"
-                        "并给出子维度和置信度。"))
+        blocks.append(p("平台导出只有「质量问题 / 描述不符 / 物流问题」这一层粗原因，"
+                        f"颗粒度不够指导动作。Agent 在此之上把评价原文归到 {n_reason} 类细原因，"
+                        "并给出子维度和置信度。换行业时，这 "
+                        f"{n_reason} 类整体换掉，底层算法一行不改。"))
         rec = getattr(self, "recent_confusion", None)
         if rec:
             blocks.append(note(f"近期归因置信度低于 0.5 的样本 {rec} 条，已在回执栏标出，可人工抽检。"))
-        tools = [{"name": "data_loader.build_dataset", "detail": rep.get("source", ""), "rows": rep.get("rows", len(self.df))}]
+        tools = [{"name": "data_loader.build_dataset", "detail": rep.get("source", ""),
+                  "rows": rep.get("rows", len(self.df))}]
         return blocks, self._receipt("dataset", tools, rep.get("source", ""))
 
     def _ans_capability(self, q, sku, reason, period):
+        n = len(classifier.REASON_ORDER)
         blocks = [
             h("我能做什么"),
-            p("我是这家店的退货诊断 Agent。所有结论都从你这张订单评价表里算出来，"
-              "不猜、不编，每个数字都能在右侧回执栏回溯到对应的查询与原文。"),
+            p(f"我是这家{self._t('store')}的{self._t('problem')}诊断 Agent。"
+              f"所有结论都从你这张订单评价表里算出来，不猜、不编，"
+              f"每个数字都能在右侧回执栏回溯到对应的查询与原文。"),
             ul([
-                "看整体退货结构：退货率、退货单、损耗、各原因占比与子维度",
-                "回答「为什么这款退货高」：定位到具体 SKU，拆主因、给原话、给整改动作",
+                f"看整体结构：{self._t('problem_rate')}、{self._t('problem_orders')}、"
+                f"损耗、各原因占比与子维度",
+                f"回答「为什么某个{self._t('item')}的{self._t('problem')}高」：定位到具体"
+                f"{self._t('item_unit')}，拆主因、给原话、给整改动作",
                 "解释主因为什么变了：从承运商、场次、类目结构里找证据，而不是套模板",
-                "算利润修复：退货率降 X 个点，物流/包装/折旧各省多少，多久回本",
+                f"算利润修复：{self._t('problem_rate')}降 X 个点，各项成本各省多少，多久回本",
                 "给可执行的话术：直接能念的那一句，以及放在哪个位置",
-                "查原文证据：混合检索召回对应差评，附 BM25 与向量两路名次",
+                "查原文证据：混合检索召回对应评价，附 BM25 与向量两路名次",
             ]),
-            note("你可以直接问：「为什么皮衣退货高」「主因怎么变的」「能省多少钱」「我现在该改哪里」。"),
+            note("当前行业档案：「" + self.profile.name + "」，原因体系 "
+                 f"{n} 类。你可以直接问：" + "、".join(
+                     f"「{x.rstrip('？?')}」" for x in list(self.profile.samples)[:3])),
         ]
         tools = [{"name": "self.describe", "detail": "capability", "rows": 0}]
         return blocks, self._receipt("capability", tools, "—")
@@ -900,23 +1016,27 @@ class StoreAgent:
         attr = metrics.attribution(self.df, per)
         top = attr[0] if attr else None
         prev = cmp_["top_from"]["name"]
-        blocks = [h("本周退货主因已切换")]
+        rate_delta = cmp_["kpi_to"]["return_rate"] - cmp_["kpi_from"]["return_rate"]
+        blocks = [h(f"本期{self._t('problem')}主因已切换")]
         if cmp_["shifted"] and top:
             blocks.append(p(
-                f"{pcn(per)}主因从「{prev}」转向「{top['name']}」，后者占退货 {PCT(top['share'])}。"
-                f"退货率从 {PCT(cmp_['kpi_from']['return_rate'])} 走到 {PCT(cmp_['kpi_to']['return_rate'])}，"
-                f"并没有因为物流整改而降下来。"))
+                f"{pcn(per)}主因从「{prev}」转向「{top['name']}」，后者占"
+                f"{self._t('problem')} {PCT(top['share'])}。"
+                f"{self._t('problem_rate')}从 {PCT(cmp_['kpi_from']['return_rate'])} "
+                f"走到 {PCT(cmp_['kpi_to']['return_rate'])}（{rate_delta:+.2f} pt）。"))
             rise = cmp_["biggest_rise"]
             drop = cmp_["biggest_drop"]
             if rise and drop:
                 blocks.append(table(
                     ["指标", "变化", "说明"],
-                    [[f"{drop['name']}占比", f"{drop['delta_pt']:+.1f} pt", "换承运商 + 珍珠棉加固已生效"],
-                     [f"{rise['name']}占比", f"{rise['delta_pt']:+.1f} pt", "皮革专场上量后版型争议集中爆发"],
-                     ["退货率", f"{cmp_['kpi_to']['return_rate'] - cmp_['kpi_from']['return_rate']:+.2f} pt", "总量未降，问题性质已变"]],
+                    [[f"{drop['name']}占比", f"{drop['delta_pt']:+.1f} pt", "占比在压下去"],
+                     [f"{rise['name']}占比", f"{rise['delta_pt']:+.1f} pt", "新冒头，优先看这一类"],
+                     [self._t("problem_rate"), f"{rate_delta:+.2f} pt",
+                      "总量没降，问题性质在换"]],
                 ))
         else:
-            blocks.append(p(f"{pcn(per)}主因是「{top['name'] if top else '—'}」，占 {PCT(top['share']) if top else '—'}。"))
+            blocks.append(p(f"{pcn(per)}主因是「{top['name'] if top else '—'}」，"
+                            f"占 {PCT(top['share']) if top else '—'}。"))
 
         if top:
             ad = advice_mod.for_reason(top["code"], self.ab)
@@ -932,8 +1052,9 @@ class StoreAgent:
         blocks.append(h("顺手算过的一笔账"))
         delta = abs(self.ab["delta_pt"]) if self.ab else 3.0
         fin = metrics.finance_model(self.df, per, delta)
-        blocks.append(p(f"按实测降幅 {delta:.1f} 个点，月度可省 {MONEY(fin['monthly_saving'])}，"
-                        f"扣掉话术改造投入后月净收益 {MONEY(fin['monthly_net'])}，"
+        blocks.append(p(f"按{'实测' if self.ab else '保守假设的'}降幅 {delta:.1f} 个点，"
+                        f"月度可省 {MONEY(fin['monthly_saving'])}，"
+                        f"扣掉整改投入后月净收益 {MONEY(fin['monthly_net'])}，"
                         f"回本 {fin['payback_months']} 个月。"))
 
         tools = [{"name": "metrics.kpi", "detail": f"{per} vs {self.baseline}", "rows": k["orders"]},

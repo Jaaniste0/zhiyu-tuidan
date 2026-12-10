@@ -3,7 +3,7 @@
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>智愈退单 · 直播退货诊断 Agent</title>
+<title>智愈 · 经营问题诊断 Agent</title>
 <link rel="stylesheet" href="{{ url_for('static', filename='app.css') }}">
 <script nonce="{{ g.csp_nonce }}">document.documentElement.classList.add("js");</script>
 </head>
@@ -12,13 +12,13 @@
 <div class="gate">
 
   <section class="gate-pitch" id="gatePitch">
-    <div class="brand rv"><em>Zhiyu Tuidan</em> · 直播退货诊断 Agent</div>
+    <div class="brand rv"><em>Zhiyu</em> · 经营问题诊断 Agent</div>
 
-    <h1 class="rv" id="pitchTitle">把每一笔退货，<br>算成<em>能改的那一句话</em>。</h1>
+    <h1 class="rv" id="pitchTitle">把每一笔差评，<br>算成<em>能改的那一步</em>。</h1>
 
     <p class="lede rv">
-      海宁中小商户的直播间里，退货不是概率问题，是信息问题。<br>
-      哪一类原因在涨、改哪句口播能压下去多少，都在这张表里。
+      服装店的退货、奶茶店的差评、数码店的故障，本质是同一个问题：<br>
+      钱从哪漏、漏在哪一类、改哪一步能补回来。系统自己认行业，也自己换说法。
     </p>
 
     <!-- 首屏只留大字与两行小字；下面这块等用户有交互（滚动 / 鼠标移动 / 触摸）才浮现 -->
@@ -26,7 +26,7 @@
       <div class="pitch-grid">
         <div class="pitch-point">
           <b>多原因细归因</b>
-          <span>平台只给「七天无理由 / 描述不符」这层粗原因，规则引擎把差评原文归到 9 类细原因与子维度。</span>
+          <span>平台只给「质量问题 / 描述不符」这层粗原因。规则引擎把评价原文归到本行业的 9 类细原因与子维度，换行业就换一整套。</span>
         </div>
         <div class="pitch-point">
           <b>RAG 检索增强</b>
@@ -34,7 +34,7 @@
         </div>
         <div class="pitch-point">
           <b>财务闭环</b>
-          <span>退货率降 1 个点，退回运费、包装耗材、二次销售折价、客服工时各减多少，多久回本。</span>
+          <span>问题率降 1 个点，配送、包装、重做报废、客服各家减多少，多久回本——按你这一行的成本结构算。</span>
         </div>
         <div class="pitch-point">
           <b>结论可回溯</b>
@@ -71,7 +71,7 @@
           <span class="role-dot"></span>
           <span>
             <span class="role-name">客服主管</span>
-            <span class="role-desc">看退货结构与差评原文 · 不管财务</span>
+            <span class="role-desc">看问题结构与评价原文 · 不管财务</span>
           </span>
           <span class="role-tag">service</span>
         </button>

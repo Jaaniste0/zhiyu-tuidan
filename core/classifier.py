@@ -28,204 +28,74 @@ from typing import Dict, Iterable, List, Optional, Sequence, Tuple
 from core import features
 from core.fastmatch import Automaton
 
-# --------------------------------------------------------------------- 原因定义
-REASON_DEFS: Dict[str, dict] = {
-    "SIZE": {
-        "name": "尺码预期偏差",
-        "short": "尺码",
-        "tone": "amber",
-        "desc": "实际版型/尺寸与直播口头表述或详情页尺码表的预期不一致",
-    },
-    "COLOR": {
-        "name": "色差预期",
-        "short": "色差",
-        "tone": "violet",
-        "desc": "直播间布光与屏幕显色造成实物颜色预期偏差",
-    },
-    "SHED": {
-        "name": "掉毛/浮毛争议",
-        "short": "掉毛",
-        "tone": "rose",
-        "desc": "毛绒类商品浮毛脱落超出买家可接受范围",
-    },
-    "MATERIAL": {
-        "name": "材质手感不符",
-        "short": "材质",
-        "tone": "teal",
-        "desc": "克重、成分、手感与宣传描述不符",
-    },
-    "LOGISTICS": {
-        "name": "物流破损",
-        "short": "物流",
-        "tone": "slate",
-        "desc": "运输环节造成外箱/包装破损并波及商品本体",
-    },
-    "CRAFT": {
-        "name": "做工瑕疵",
-        "short": "做工",
-        "tone": "orange",
-        "desc": "走线、五金、包边等生产端瑕疵",
-    },
-    "DELAY": {
-        "name": "发货延迟",
-        "short": "延迟",
-        "tone": "blue",
-        "desc": "超出承诺时效发货，买家等不及或错过使用场景",
-    },
-    "MISSING": {
-        "name": "漏发/配件缺失",
-        "short": "漏发",
-        "tone": "green",
-        "desc": "主件或承诺赠品、配件未随包发出",
-    },
-    "OTHER": {
-        "name": "其他/主观不满意",
-        "short": "其他",
-        "tone": "gray",
-        "desc": "无明确商品质量指向的退货",
-    },
-}
+# --------------------------------------------------------------------- 归因表
+# 这些名字（REASON_DEFS / REASON_ORDER / LEXICON / COARSE_PRIOR / SUBTYPE_KW）
+# 原先在本模块里写死成服装那一套，现在由「行业档案」提供（core/industry/）。
+# 之所以仍然保留同样的模块级名字，是因为 metrics、agent、learned、tools 都在读它们：
+# 换档案时只要把这些名字重新指向新表，上层一行都不用改。
+#
+# 注意：这里存的是对档案内部 dict 的引用，没有任何一处会去改它们。
+# 档案对象构造完就不再变；切换时整体换引用，读方要么看到旧的、要么看到新的。
+PROFILE_KEY: str = ""
+REASON_DEFS: Dict[str, dict] = {}
+REASON_ORDER: List[str] = []
+LEXICON: Dict[str, Dict[str, float]] = {}
+COARSE_PRIOR: Dict[str, Dict[str, float]] = {}
+SUBTYPE_KW: Dict[str, list] = {}
+SUBTYPE_ALLOW: Dict[str, Dict[str, set]] = {}
+FALLBACK_SUBTYPE: Dict[str, str] = {}
 
-REASON_ORDER = ["SIZE", "COLOR", "SHED", "MATERIAL", "LOGISTICS", "CRAFT", "DELAY", "MISSING", "OTHER"]
+_LEX_AC: Optional[Automaton] = None
+_SUBTYPE_AC: Optional[Automaton] = None
+_SUBTYPE_ORDER: Dict[Tuple[str, str], int] = {}
 
-# --------------------------------------------------------------------- 关键词表
-# 词 -> 权重。权重差来自误报率：越专属的词给越高分。
-LEXICON: Dict[str, Dict[str, float]] = {
-    "SIZE": {
-        "偏小": 2.6, "偏大": 2.4, "小一码": 2.6, "大一码": 2.6, "尺码": 2.0,
-        "码数": 1.8, "号码": 1.2, "尺码表": 2.2, "均码": 1.6, "版型": 2.0,
-        "胸围": 1.8, "肩宽": 1.8, "袖长": 1.6, "腰围": 1.6, "穿不进": 2.4,
-        "穿不上": 2.2, "紧": 1.2, "紧绷": 1.8, "太紧": 2.2, "套不进": 2.2,
-        "塞不进": 2.0, "盖不住": 1.8, "尺寸不对": 2.4, "尺寸": 1.4,
-        "四角": 1.2, "床": 1.0, "被子": 1.2, "偏瘦": 1.6, "偏肥": 1.4,
-        "换大一码": 2.6, "拍大一码": 2.4, "短两": 1.8, "短了": 1.6,
-    },
-    "COLOR": {
-        "色差": 3.0, "偏灰": 2.2, "偏黄": 2.2, "偏红": 2.2, "偏暗": 2.0,
-        "发黄": 2.0, "发灰": 2.0, "两个色": 2.6, "不是一个色": 2.6,
-        "颜色": 1.8, "色号": 2.0, "打光": 2.4, "直播间是": 1.8,
-        "实物比": 1.8, "实物颜色": 2.6, "屏幕": 1.6, "土黄": 2.2,
-        "雾霾蓝": 1.8, "焦糖": 1.4, "奶白": 1.2, "米白": 1.2, "脏粉": 1.8,
-        "深两个": 2.4, "显色": 1.6, "不是这个颜色": 2.6,
-    },
-    "SHED": {
-        "掉毛": 3.0, "浮毛": 2.8, "绒毛": 2.0, "起毛": 1.8, "一手毛": 2.8,
-        "全是毛": 2.6, "沾": 1.4, "毛领": 1.6, "颗粒绒": 1.6, "掉得": 2.2,
-        "满地": 1.8, "粘毛": 2.2, "脱落": 1.6, "绒毛掉": 2.8, "过敏": 1.8,
-        "扫都扫不干净": 2.2, "一抖": 2.2, "一抓一把": 2.8,
-    },
-    "MATERIAL": {
-        "手感": 2.6, "材质": 2.4, "化纤": 2.4, "成分": 2.2, "纯羊毛": 2.2,
-        "不是全棉": 2.6, "全棉": 1.6, "起球": 2.2, "薄很多": 2.4, "太薄": 2.2,
-        "透光": 2.0, "发硬": 2.2, "发涩": 2.2, "味道": 1.8, "塑料味": 2.4,
-        "胶味": 2.4, "头层皮": 1.8, "克重": 2.2, "跟说的": 1.8, "不像": 1.4,
-    },
-    "LOGISTICS": {
-        "破损": 3.0, "压扁": 2.6, "压痕": 2.4, "箱子破": 2.8, "包装破": 2.6,
-        "包装袋破": 2.8, "外箱": 2.2, "折断": 2.4, "瘪": 2.2, "暴力": 2.4,
-        "快递": 1.6, "物流": 1.8, "泡过": 2.4, "霉点": 2.2, "蹭掉": 2.4,
-        "变形": 1.8, "折痕": 1.8, "污渍": 2.0, "沾了灰": 2.2, "划痕": 2.2,
-    },
-    "CRAFT": {
-        "线头": 2.6, "走线": 2.6, "开线": 2.6, "脱线": 2.6, "跳线": 2.6,
-        "拉链": 2.4, "卡住": 1.8, "扣子": 2.0, "歪": 1.8, "小洞": 2.4,
-        "包边": 2.2, "散开": 2.0, "五金": 2.0, "缝": 1.8, "做工": 2.2,
-        "瑕疵": 2.2, "破了": 1.6,
-    },
-    "DELAY": {
-        "没发货": 3.0, "不发货": 3.0, "十天": 2.2, "才发": 2.4, "压了": 2.0,
-        "催了": 2.2, "承诺": 1.8, "时效": 2.0, "赶不上": 2.2, "预售": 1.8,
-        "很慢": 2.2, "一周才": 2.4, "迟迟": 2.2,
-    },
-    "MISSING": {
-        "漏发": 3.0, "少发": 2.8, "没发": 2.4, "只发了": 2.8, "只发了一只": 3.0,
-        "缺": 1.6, "赠品": 2.0, "配件": 1.8, "枕套": 1.4, "没给": 2.2,
-        "缺失": 2.2, "少一件": 2.6,
-    },
-    "OTHER": {
-        "不满意": 1.6, "不喜欢": 2.0, "用不上": 2.2, "就是想退": 2.4,
-        "没什么问题": 1.8, "花色": 1.4, "后悔": 2.0,
-    },
-}
 
-# 平台粗口径退货原因 -> 各细因的额外先验（对数域加项）
-COARSE_PRIOR: Dict[str, Dict[str, float]] = {
-    "七天无理由退货": {"SIZE": 0.9, "COLOR": 0.5, "OTHER": 1.1, "SHED": 0.1},
-    "描述不符": {"COLOR": 1.0, "MATERIAL": 0.9, "SIZE": 0.4, "SHED": 0.4},
-    "质量问题": {"CRAFT": 1.0, "SHED": 0.8, "MATERIAL": 0.6, "LOGISTICS": 0.5},
-    "物流问题": {"LOGISTICS": 1.3, "DELAY": 1.0},
-    "其他": {"OTHER": 1.0, "MISSING": 0.5},
-    "不喜欢/效果不好": {"OTHER": 1.3, "COLOR": 0.4, "MATERIAL": 0.3},
-}
+def _build_lexicon_ac(lexicon: Dict[str, Dict[str, float]]) -> Automaton:
+    pats: Dict[str, List[tuple]] = {}
+    for reason, table in lexicon.items():
+        for word, w in table.items():
+            pats.setdefault(word, []).append((reason, word, w))
+    return Automaton(pats)
 
-# --------------------------------------------------------------------- 子维度
-# 子类只在「类目允许集」里选：家纺不存在「版型偏小」，服饰不存在「床品尺寸不符」。
-# 权重比主因表更细，因为这些词本身就是人写评价时的落点。
-SUBTYPE_KW = {
-    "SIZE": [
-        ("版型偏小", {"偏小": 3, "小一码": 3, "小一号": 3, "小了一圈": 3, "穿不进": 3, "穿不进去": 3,
-                  "穿不上": 2, "太紧": 2, "紧": 1, "拍大一码": 3, "换大一码": 3, "胸围": 2,
-                  "胳膊": 2, "偏瘦": 2, "收太狠": 2, "短马": 1}),
-        ("版型偏大", {"偏大": 3, "大一码": 3, "大一圈": 3, "太肥": 3, "袖子能盖": 3, "像 xl": 3}),
-        ("床品尺寸不符", {"床": 2, "被套": 3, "四角": 3, "盖不住": 3, "套不进": 3, "塞不进": 3,
-                     "枕套": 2, "加大款": 3, "尺寸明显不对": 3, "被子": 2, "短了两厘米": 3,
-                     "对不上": 2, "通用尺寸": 2}),
-        ("标注尺码不规范", {"均码": 3, "尺码表": 3, "标注": 3, "标的是": 2}),
-    ],
-    "COLOR": [
-        ("直播打光色差", {"打光": 3, "直播间": 2, "直播里": 2, "屏幕": 2, "挂在那里": 2, "主播穿": 3,
-                    "差太多": 2, "完全两个色": 2, "两个颜色": 2}),
-        ("实物偏深", {"偏深": 3, "深两个": 3, "偏暗": 3, "发灰": 3, "偏灰": 2, "土黄": 3,
-                  "发黄": 3, "偏红": 3, "脏粉": 3, "发闷": 2}),
-        ("实物偏浅", {"偏浅": 3, "发白": 3, "浅了": 3}),
-    ],
-    "SHED": [
-        ("浮毛脱落", {"浮毛": 3, "一手毛": 3, "一抖": 3, "全是毛": 3, "绒毛一直掉": 2,
-                  "沾一层": 2, "一抓一把": 3}),
-        ("清洗后掉毛", {"洗": 3, "下水": 3, "脱水": 3}),
-        ("售后承诺未兑现", {"抗掉毛": 3, "广告写": 2, "说是": 2}),
-    ],
-    "LOGISTICS": [
-        ("外箱破损", {"外箱": 3, "箱子破": 3, "盒子瘪": 3, "压扁": 3, "快递箱破": 3}),
-        ("内包装破损", {"包装袋破": 3, "包装破": 2, "内包装": 3, "大口子": 3}),
-        ("受潮/污染", {"泡过": 3, "霉点": 3, "污渍": 3, "沾了灰": 2, "压痕": 2}),
-    ],
-    "CRAFT": [
-        ("走线/缝合", {"走线": 3, "线头": 3, "开线": 3, "脱线": 3, "跳线": 3, "包边": 3,
-                  "散开": 2, "小洞": 2}),
-        ("五金/配件", {"拉链": 3, "扣子": 3, "五金": 3, "卡住": 3}),
-    ],
-    "MATERIAL": [
-        ("成分与宣传不符", {"化纤": 3, "纯羊毛": 3, "成分": 3, "头层皮": 3, "全棉": 3,
-                    "起球": 2, "手感": 2, "发硬": 2, "发涩": 2}),
-        ("克重/厚度不足", {"薄": 3, "透光": 3, "克重": 3, "厚实": 3}),
-        ("气味异常", {"味道": 4, "塑料味": 5, "胶味": 5}),
-    ],
-    "DELAY": [
-        ("超时发货", {"没发货": 3, "才发": 3, "迟迟": 3, "一周才": 3, "十天": 3, "催了": 3,
-                  "赶不上": 2}),
-        ("预售超期", {"预售": 3, "压了": 3, "承诺": 2}),
-    ],
-    "MISSING": [
-        ("主件漏发", {"只发了": 3, "只发了一只": 3, "少一件": 3, "被套": 2}),
-        ("赠品/配件漏发", {"赠品": 3, "配件": 3, "防尘袋": 3, "毛球修剪器": 3, "枕套": 2,
-                     "手套": 2, "毛领": 2}),
-    ],
-    "OTHER": [("主观不满意", {"不满意": 3, "不喜欢": 3, "用不上": 3, "后悔": 3})],
-}
 
-# 类目 -> 允许的子类集合；未列出的类目不限制
-SUBTYPE_ALLOW = {
-    "家纺": {"SIZE": {"床品尺寸不符", "标注尺码不规范"}},
-    "服饰": {"SIZE": {"版型偏小", "版型偏大", "标注尺码不规范"}},
-}
+def _build_subtype_ac(subtypes: Dict[str, list]):
+    pats: Dict[str, List[tuple]] = {}
+    order: Dict[Tuple[str, str], int] = {}
+    for label, rules in subtypes.items():
+        for idx, (name, table) in enumerate(rules):
+            order[(label, name)] = idx
+            for kw, w in table.items():
+                pats.setdefault(kw, []).append((label, name, kw, w))
+    return Automaton(pats), order
 
-FALLBACK_SUBTYPE = {
-    "SIZE": "尺寸预期不符", "COLOR": "颜色预期不符", "SHED": "浮毛脱落",
-    "MATERIAL": "材质不符", "LOGISTICS": "包装破损", "CRAFT": "做工瑕疵",
-    "DELAY": "发货慢", "MISSING": "漏发", "OTHER": "主观不满意",
-}
 
+def use_profile(p) -> None:
+    """切换到某份行业档案：换表 + 重建自动机 + 清归因缓存。
+
+    自动机必须重建——它是按词表编译出来的，换词表不重建等于还在用旧词。
+    缓存也必须清：缓存键里没有档案，留着就会把服装的判定答给奶茶店。
+    """
+    global PROFILE_KEY, REASON_DEFS, REASON_ORDER, LEXICON, COARSE_PRIOR
+    global SUBTYPE_KW, SUBTYPE_ALLOW, FALLBACK_SUBTYPE
+    global _LEX_AC, _SUBTYPE_AC, _SUBTYPE_ORDER
+
+    lex_ac = _build_lexicon_ac(p.lexicon)
+    sub_ac, sub_order = _build_subtype_ac(p.subtypes)
+
+    # 先算完再整体赋值：中途抛出异常时，模块里的表还是完整可用的旧档案
+    PROFILE_KEY = p.key
+    REASON_DEFS = p.reasons
+    REASON_ORDER = list(p.reason_order)
+    LEXICON = p.lexicon
+    COARSE_PRIOR = p.coarse_prior
+    SUBTYPE_KW = p.subtypes
+    SUBTYPE_ALLOW = p.subtype_allow
+    FALLBACK_SUBTYPE = p.fallback_subtype
+    _LEX_AC, _SUBTYPE_AC, _SUBTYPE_ORDER = lex_ac, sub_ac, sub_order
+    _classify_cached.cache_clear()
+
+
+_apply_initial = True
 
 _TOKEN_RE = re.compile(r"[\u4e00-\u9fa5A-Za-z0-9]+")
 
@@ -241,32 +111,6 @@ def _learned():
     """延迟导入：core/learned.py 反过来要用本模块的词表与口径，模块级导入会成环。"""
     from core import learned
     return learned.get()
-
-
-# --------------------------------------------------------------------- 匹配器
-# 词表 → 自动机，模块导入时建一次。单条文本的匹配复杂度从
-# O(词表 × 文本长度) 降到 O(文本长度)，装载 7,380 条数据的差距是一个数量级。
-def _build_lexicon_ac() -> Automaton:
-    pats: Dict[str, List[tuple]] = {}
-    for reason, table in LEXICON.items():
-        for word, w in table.items():
-            pats.setdefault(word, []).append((reason, word, w))
-    return Automaton(pats)
-
-
-def _build_subtype_ac():
-    pats: Dict[str, List[tuple]] = {}
-    order: Dict[Tuple[str, str], int] = {}
-    for label, rules in SUBTYPE_KW.items():
-        for idx, (name, table) in enumerate(rules):
-            order[(label, name)] = idx
-            for kw, w in table.items():
-                pats.setdefault(kw, []).append((label, name, kw, w))
-    return Automaton(pats), order
-
-
-_LEX_AC = _build_lexicon_ac()
-_SUBTYPE_AC, _SUBTYPE_ORDER = _build_subtype_ac()
 
 
 def _norm(text: str) -> str:
@@ -300,7 +144,8 @@ def image_scores(features: Optional[dict]) -> Dict[str, float]:
     只有「色差」能被图像直接支持，其余原因此通道恒为 0，不做牵强归因。
     """
     out = {k: 0.0 for k in REASON_ORDER}
-    if not features:
+    if not features or "COLOR" not in out:
+        # 档案里没有「色差」这类原因（比如餐饮），图像通道不参与打分
         return out
     hue = abs(float(features.get("hue_shift", 0) or 0))
     bright = abs(float(features.get("bright_shift", 0) or 0))
@@ -338,9 +183,12 @@ def classify(text: str, coarse_reason: str = "", image_features: Optional[dict] 
 
     peak = max(total.values())
     if peak <= 0:
-        # 文本、图像、粗标签全无信号：显式落到「其他」，并把置信度压低
+        # 文本、图像、粗标签全无信号：显式落到「其他」，并把置信度压低。
+        # 每份档案都应当有 OTHER；万一某份外部档案没有，退到最后一个原因，
+        # 而不是抛 KeyError 把整批装载打断。
+        none_code = "OTHER" if "OTHER" in REASON_DEFS else REASON_ORDER[-1]
         return {
-            "label": "OTHER", "name": REASON_DEFS["OTHER"]["name"], "subtype": "信号不足",
+            "label": none_code, "name": REASON_DEFS[none_code]["name"], "subtype": "信号不足",
             "confidence": 0.34, "scores": total, "evidence": [], "channels": {"text": 0, "prior": 0, "image": 0},
             "note": "三路信号均未命中，归入其他并标记低置信",
             "decided_by": "rule", "model_terms": [], "mixed_with": [],
@@ -511,6 +359,13 @@ def classify_rows(rows: Iterable[dict]) -> List[dict]:
         })
         out.append(merged)
     return out
+
+
+# 模块加载时先挂上默认档案（服装）。这样只用 classifier 的脚本、tools 与测试
+# 不必先经过 industry 层，行为与改造前完全一致。
+from core.industry import active as _active_industry  # noqa: E402
+
+use_profile(_active_industry())
 
 
 if __name__ == "__main__":

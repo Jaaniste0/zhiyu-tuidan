@@ -51,7 +51,8 @@ def _preload_dense_deps():
 threading.Thread(target=_preload_dense_deps, name="preload-sklearn", daemon=True).start()
 
 from core import agent as agent_mod  # noqa: E402  (顺序有意为之：先起预载线程)
-from core import charts, data_loader, learned, llm_client, metrics, rag, report, staff
+from core import charts, classifier, data_loader, industry, learned, llm_client, metrics, rag, report, staff
+from core.industry import detect as industry_detect, knowledge as industry_knowledge
 from core import store as store_mod
 
 BASE = os.path.dirname(os.path.abspath(__file__))
@@ -137,26 +138,29 @@ class State:
         self._memo = {}
         self.load_ms = {}
 
-    def load(self, source=None, filename="reviews_demo.csv", mode="replace"):
+    def load(self, source=None, filename="reviews_demo.csv", mode="replace",
+             industry_key=None, demo_key="apparel"):
         """
         装载数据集。三条来源，优先级从高到低：
 
-            1. source 给了文件      → 解析、归因、写进存储后端（mode=replace/append）
+            1. source 给了文件      → 解析、识别行业、归因、写进存储后端
             2. 存储后端里有数据      → 直接读回来（重启恢复，不再重算归因）
             3. 都没有                → 内置演示集
 
-        第 2 条是这次改的重点：早先上传的数据只在内存里，进程一重启就没了，
+        第 2 条是持久化那次改的重点：早先上传的数据只在内存里，进程一重启就没了，
         运维重启一次服务商家就得重传一遍。现在上传即落库，重启读回。
+
+        industry_key 为空表示「让系统自己识别」；给了就按用户选的那份档案走。
         """
         with self.lock:
             t0 = time.time()
             store = store_mod.get_store()
 
             if source is None:
-                df, report = self._load_persisted(store)
+                df, report = self._load_persisted(store, demo_key)
                 t_parse = time.time() - t0
             else:
-                ds = data_loader.build_dataset(source, filename)
+                ds = data_loader.build_dataset(source, filename, industry_key=industry_key)
                 t_parse = time.time() - t0
                 df, report = self._persist(store, ds, mode)
 
@@ -173,6 +177,11 @@ class State:
             self.report = report
             self.report["index_ms"] = int((t2 - t1) * 1000)
             self.report["load_ms"] = int(t_parse * 1000)
+            # 演示集自带招牌（见 data_loader.DEMO_STORE）。商家上传的数据没有这个键，
+            # 顶栏就退回账号里的店名。
+            if self.report.get("is_demo"):
+                self.report["demo_store"] = data_loader.DEMO_STORE.get(
+                    (self.report.get("industry") or {}).get("key") or "", "")
             self.loaded_at = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
             self.source = report.get("source") or ""
             self.load_ms = {"parse": int(t_parse * 1000), "index": int((t2 - t1) * 1000)}
@@ -183,9 +192,117 @@ class State:
             threading.Thread(target=_warm_charts, name="warm-charts", daemon=True).start()
             return report
 
+    # ------------------------------------------------------------ 换行业
+    def set_industry(self, key: str) -> dict:
+        """把当前数据集切到另一个行业档案，并按新档案重算归因。
+
+        为什么必须重算而不是只换文案：原因体系换了，「太甜」在原档案下根本
+        不是一个类别。只换界面名词、留着旧归因，等于给结论换个标签继续用。
+        重算一条数据是一次纯规则打分（毫秒级），没必要为省这点时间去冒险。
+
+        例外：如果此刻载入的是**内置演示集**，就顺手把演示数据也换成该行业的
+        那一份。把服装的表挂到茶饮的原因体系上，归因会算成一屏「其他/主观不满」，
+        看起来像系统坏了——演示场景里这种「技术上正确、观感上灾难」的事要避免。
+        商家自己上传的表绝不自动替换，那是他的数据。
+        """
+        is_demo = bool((self.report or {}).get("is_demo")) or \
+            str((self.report or {}).get("source", "")).startswith("内置演示集")
+        if is_demo and key in data_loader.DEMOS:
+            raw, _label = data_loader.load_demo(key)
+            demo_name = os.path.basename(data_loader.DEMOS[key][0])
+            rep = self.load(source=raw, filename=demo_name, mode="replace",
+                            industry_key=key, demo_key=key)
+            # 走的是「商家上传」那条装载路径，所以要在这里把演示身份补回来：
+            # 少了 is_demo，界面会写「商家上传 · reviews_demo_food.csv」，
+            # 下次再切行业也不会跟着换数据；少了 demo_store，顶栏还挂着家纺的招牌。
+            rep["is_demo"] = True
+            rep["source"] = _label
+            rep["demo_store"] = data_loader.DEMO_STORE.get(key, "")
+            log.info("换行业时同步切换演示集 key=%s rows=%d", key, rep.get("rows", 0))
+            # 补写回去：免得重启后从库里读回来的是一份「看着像上传、其实是演示」的
+            # 数据——那样再切行业就不会跟着换演示集了。
+            try:
+                store = store_mod.get_store()
+                if store.count() > 0:
+                    store.save(self.df, {"report": rep,
+                                         "model_sig": learned.signature(),
+                                         "industry_key": key})
+            except Exception as e:  # noqa: BLE001
+                log.warning("演示集回写失败（本次仅内存生效）：%s: %s", e.__class__.__name__, e)
+            return rep
+
+        with self.lock:
+            p = industry.set_active(industry.get(key))
+            t0 = time.time()
+            data_loader.reclassify(self.df, industry_key=key)
+            det = {"key": p.key, "name": p.name, "confidence": 1.0,
+                   "decided_by": "manual", "scores": [],
+                   "evidence": ["由用户切换"], "note": "行业由用户指定"}
+            rep = data_loader.refresh_report(self.df, base=self.report)
+            rep["industry"] = {**det, "profile": p.public()}
+            rep["industry_key"] = key
+            rep["reclassify_ms"] = int((time.time() - t0) * 1000)
+            rep["index_ms"] = (self.report or {}).get("index_ms", 0)
+
+            try:
+                store = store_mod.get_store()
+                if store.count() > 0:
+                    store.save(self.df, {"report": rep, "model_sig": learned.signature(),
+                                         "industry_key": key})
+            except Exception as e:  # noqa: BLE001
+                log.warning("换行业后回写失败（本次仅内存生效）：%s: %s", e.__class__.__name__, e)
+                rep.setdefault("notes", []).append("行业切换未能写回库，重启后需重新切换")
+
+            self.report = rep
+            if self.agent is not None:
+                self.agent.report = rep
+            self.gen += 1
+            self._memo.clear()
+            return rep
+
+    # ------------------------------------------------------------ 知识补全
+    def enrich_industry(self, force: bool = False) -> dict:
+        """给当前行业档案补一层知识（模型 + 可选联网），补完重算归因。
+
+        三个「不」：不换原因体系（只加词、加动作）、不碰任何指标
+        （补全只改解释口径，数字仍从原表算）、不影响主流程（失败就安静退回）。
+        """
+        prof = industry.active()
+        payload = industry_knowledge.from_data(self.df, prof.key, prof.name)
+        out = industry_knowledge.enrich(prof, payload, force=force)
+        res = {"ok": bool(out["ok"]), "reason": out["reason"],
+               "source": out["source"], "words": out["words"], "actions": out["actions"]}
+        if not out["ok"]:
+            return res
+        with self.lock:
+            p = industry.set_active(out["profile"])
+            t0 = time.time()
+            data_loader.reclassify(self.df, industry_key=p.key)
+            rep = data_loader.refresh_report(self.df, base=self.report)
+            rep.setdefault("notes", []).append(
+                f"行业知识已补全（来源：{res['source']}，"
+                f"新增 {res['words']} 个关键词 / {res['actions']} 条整改动作）；"
+                f"只加不换，原因体系未变")
+            rep["industry"] = {**(rep.get("industry") or {}), "profile": p.public()}
+            rep["reclassify_ms"] = int((time.time() - t0) * 1000)
+            try:
+                store = store_mod.get_store()
+                if store.count() > 0:
+                    store.save(self.df, {"report": rep, "model_sig": learned.signature(),
+                                         "industry_key": p.key})
+            except Exception as e:  # noqa: BLE001
+                log.warning("补全后回写失败（本次仅内存生效）：%s: %s", e.__class__.__name__, e)
+            self.report = rep
+            if self.agent is not None:
+                self.agent.report = rep
+            self.gen += 1
+            self._memo.clear()
+        res["report"] = rep
+        return res
+
     # ------------------------------------------------------------ 存储衔接
-    def _load_persisted(self, store):
-        """先试存储后端，没有再回演示集。顺带做一次模型版本体检。"""
+    def _load_persisted(self, store, demo_key="apparel"):
+        """先试存储后端，没有再回演示集。顺带做两次体检：行业、模型版本。"""
         try:
             df = store.load()
         except Exception as e:  # noqa: BLE001
@@ -193,10 +310,21 @@ class State:
             df = None
 
         if df is None:
-            ds = data_loader.build_dataset()
+            raw, _label = data_loader.load_demo(demo_key)
+            ds = data_loader.build_dataset(io.BytesIO(raw), f"demo_{demo_key}.csv",
+                                           industry_key=None if demo_key == "apparel" else demo_key)
             rep = dict(ds["report"])
+            if demo_key != "apparel":
+                # 演示集自带行业，识别结论标成 demo 而不是 auto，界面上一眼能看出
+                # 「这是内置样例」而不是「系统猜的」
+                rep["industry"] = {**rep.get("industry", {}), "decided_by": "demo"}
             rep["storage"] = "demo"
             rep["storage_rows"] = 0
+            # 走 BytesIO 是为了统一入口，但来源得改回来：否则界面会写
+            # 「商家上传 · demo_apparel.csv」——既不是他上传的，也不是个真实文件名。
+            # is_demo 是给「换行业」用的：内置演示集可以连数据一起换。
+            rep["source"] = _label
+            rep["is_demo"] = True
             return ds["df"], rep
 
         meta = store.meta()
@@ -207,15 +335,38 @@ class State:
         rep["storage_rows"] = int(len(df))
         rep["stored_at"] = meta.get("updated_at", "")
 
-        # 模型换过之后，库里存的是旧模型的判定。不重算的话「界面上的 100%」
-        # 和「实际跑出来的结论」会对不上——可复现性是这套系统的立身之本，
-        # 宁可多花几秒重算一遍，也不留这种不一致。
+        # ---- 体检一：这份库是按哪个行业档案归因的 ----
+        # 老库（改造前写入的）没有 industry_key，按服装处理即可——那时的表就是服装。
+        saved_key = meta.get("industry_key") or (rep.get("industry_key") or "")
+        current = industry.active().key
+        if not saved_key:
+            # 改造后第一次读老库：用数据自己判一次，判出别的行业就重算归因
+            det = industry_detect.detect(df)
+            saved_key = det["key"]
+            if saved_key != current:
+                log.warning("库内数据识别为「%s」，重算归因以对齐行业档案…", saved_key)
+                data_loader.reclassify(df, industry_key=saved_key)
+                rep = data_loader.refresh_report(df, base=rep)
+                rep["industry"] = {**det, "profile": industry.active().public()}
+                rep["industry_key"] = saved_key
+                try:
+                    store.save(df, {"report": rep, "model_sig": learned.signature(),
+                                    "industry_key": saved_key})
+                except Exception as e:  # noqa: BLE001
+                    log.warning("行业重算结果回写失败：%s", e)
+        elif saved_key != current:
+            industry.set_active(industry.get(saved_key))
+            rep.setdefault("industry_key", saved_key)
+
+        # ---- 体检二：模型换过之后，库里存的是旧模型的判定 ----
+        # 不重算的话「界面上的 100%」和「实际跑出来的结论」会对不上——
+        # 可复现性是这套系统的立身之本，宁可多花几秒重算一遍。
         saved_sig = meta.get("model_sig", "")
         now_sig = learned.signature()
         if saved_sig and now_sig and saved_sig != now_sig:
             t = time.time()
             log.warning("模型已更新（%s → %s），重算库内归因…", saved_sig, now_sig)
-            data_loader.reclassify(df)
+            data_loader.reclassify(df, industry_key=saved_key or current)
             rep = data_loader.refresh_report(df, base=rep)
             rep["reclassified"] = True
             log.info("归因重算完成 %d 行 · %d ms", len(df), int((time.time() - t) * 1000))
@@ -228,15 +379,18 @@ class State:
     def _persist(self, store, ds, mode):
         """把新数据写进存储。mode=append 时按订单号去重后合并。
 
-        写入 meta 的统一约定：{"report": 完整报表, "model_sig": 模型指纹}。
+        写入 meta 的统一约定：{"report": 完整报表, "model_sig": 模型指纹,
+        "industry_key": 本份数据用的行业档案}。
         报表整块存而不是拆成扁平的 key，是为了读回来能原样交给前端——
         拆开存的话，读的时候还得记得把它拼回去，迟早漏字段。
         """
         df, rep = ds["df"], dict(ds["report"])
         sig = learned.signature()
+        ikey = (ds.get("industry") or {}).get("key") or industry.active().key
         try:
             if mode == "append" and store.count() > 0:
-                added = store.append(df, {"report": rep, "model_sig": sig})
+                added = store.append(df, {"report": rep, "model_sig": sig,
+                                          "industry_key": ikey})
                 merged = store.load()
                 if merged is not None:
                     df = merged
@@ -245,9 +399,9 @@ class State:
                 rep["added"] = added
                 rep["skipped"] = int(len(ds["df"]) - added)
                 # 合并后的报表要覆盖回去，否则下次启动读到的是「本次上传」的统计
-                store.save(df, {"report": rep, "model_sig": sig})
+                store.save(df, {"report": rep, "model_sig": sig, "industry_key": ikey})
             else:
-                store.save(df, {"report": rep, "model_sig": sig})
+                store.save(df, {"report": rep, "model_sig": sig, "industry_key": ikey})
                 rep["mode"] = "replace"
             rep["storage"] = store.kind
             rep["storage_rows"] = int(len(df))
@@ -458,6 +612,9 @@ def _state_core() -> dict:
             "report": STATE.report,
             "rag": STATE.retriever.info(),
             "model": _model_info(),
+            # 当前行业档案（含界面用词与推荐问法）。放在顶层而不是只塞进 report，
+            # 是因为前端每个页面都要读它——顶层少一层 .report，模板里少一层判空。
+            "industry": (STATE.report or {}).get("industry", {}),
             "compare": metrics.compare_periods(STATE.df, ag.baseline, per),
             "loaded_at": STATE.loaded_at,
         }
@@ -470,6 +627,10 @@ def _state_payload() -> dict:
     body = dict(_state_core())
     body["user"] = _user()
     body["store"] = (session.get("user") or {}).get("store") or STATE.agent.store
+    # 演示集自带门店名时优先用它：账上这家店叫「暖野家纺」，可切到茶饮档案后
+    # 顶栏还挂家纺的招牌，看起来就像数据挂错了。只在 is_demo 成立时覆盖，
+    # 商家自己上传的数据一律沿用账号里的店名。
+    body["demo_store"] = (STATE.report or {}).get("demo_store", "")
     return body
 
 
@@ -732,9 +893,71 @@ class SampleResource(Resource):
     def get(self):
         if not _user():
             return err("未登录", 401)
-        path = os.path.join(DATA, "reviews_demo.csv")
-        return send_file(path, as_attachment=True, download_name="reviews_demo.csv",
+        which = (request.args.get("demo") or "apparel").strip().lower()
+        name = "reviews_demo_food.csv" if which == "food" else "reviews_demo.csv"
+        path = os.path.join(DATA, name)
+        if not os.path.exists(path):
+            path = os.path.join(DATA, "reviews_demo.csv")
+        return send_file(path, as_attachment=True, download_name=os.path.basename(path),
                          mimetype="text/csv")
+
+
+class IndustryResource(Resource):
+    """行业档案：当前是哪一份、还有哪些可选、要不要手动换。"""
+
+    def get(self):
+        if not _user():
+            return err("未登录", 401)
+        STATE.ensure()
+        rep = STATE.report or {}
+        return ok({
+            "active": industry.active().public(),
+            "detected": rep.get("industry", {}),
+            "options": industry.listing(),
+        })
+
+    def post(self):
+        # 换行业等于换一套归因口径，属于数据级操作，按数据权限判（与上传同级）
+        guard = need("dataset")
+        if guard:
+            return guard
+        body = request.get_json(silent=True) or {}
+        key = (body.get("key") or "").strip().lower()
+        if key not in industry.keys():
+            return err(f"未知行业：{key or '（空）'}；可选 "
+                       f"{'、'.join(industry.keys())}", 400)
+        t0 = time.time()
+        rep = STATE.set_industry(key)
+        log.info("行业切换 key=%s rows=%d reclassify=%dms ms=%d",
+                 key, rep.get("rows", 0), rep.get("reclassify_ms", 0),
+                 int((time.time() - t0) * 1000))
+        return ok({"report": rep, "state": _state_payload()})
+
+
+class IndustryEnrichResource(Resource):
+    """行业知识补全：让系统去「查一查这个行业通常都有哪些问题」。
+
+    这是界面上那个「补全行业知识」按钮的后端。默认不自动跑——一次模型调用
+    要几秒，不该挡在上传路径上；而且补全产物只影响解释口径，晚一步也没关系。
+    """
+
+    def post(self):
+        guard = need("dataset")
+        if guard:
+            return guard
+        STATE.ensure()
+        body = request.get_json(silent=True) or {}
+        force = bool(body.get("force"))
+        t0 = time.time()
+        out = STATE.enrich_industry(force=force)
+        log.info("行业补全 key=%s ok=%s source=%s words=%d actions=%d ms=%d",
+                 (STATE.report or {}).get("industry_key", ""), out["ok"], out["source"],
+                 out["words"], out["actions"], int((time.time() - t0) * 1000))
+        if not out["ok"]:
+            # 400 而不是 500：这是「这次补不了」，不是服务坏了
+            return err(out["reason"] or "行业知识补全未生效", 400)
+        return ok({"enrich": {k: v for k, v in out.items() if k != "report"},
+                   "report": out["report"], "state": _state_payload()})
 
 
 # --------------------------------------------------------------------- 财务
@@ -840,7 +1063,7 @@ class CostChart(ChartResource):
     kind = "cost"
 
     def _render(self, per):
-        labels = [n for _, n, _ in metrics.COST_FIELDS]
+        labels = [n for _, n, _ in metrics.cost_fields()]
         return charts.cost_stack(_sensitivity(per), labels)
 
 
@@ -903,6 +1126,12 @@ class AnalyzeImageResource(Resource):
     def post(self):
         if not _user():
             return err("未登录", 401)
+        # 图像通道只服务「色差」这一路证据。餐饮这类档案里没有色差，
+        # 硬算出来也没地方落——直接说清楚，别让商家看到「图像解析失败」。
+        if "COLOR" not in classifier.REASON_ORDER:
+            p = industry.active()
+            return err(f"当前行业档案是「{p.name}」，原因体系里没有「色差」这一类，"
+                       f"图像通道不适用；这类问题请用评价原文或点单数据来判断。", 400)
         f1 = request.files.get("buyer")
         f2 = request.files.get("listing")
         if not f1:
@@ -1054,6 +1283,8 @@ api.add_resource(StaffResetResource, "/api/staff/<string:username>/reset")
 api.add_resource(UploadResource, "/api/dataset/upload")
 api.add_resource(ResetResource, "/api/dataset/reset")
 api.add_resource(SampleResource, "/api/dataset/sample")
+api.add_resource(IndustryResource, "/api/dataset/industry")
+api.add_resource(IndustryEnrichResource, "/api/dataset/industry/enrich")
 api.add_resource(FinanceResource, "/api/finance")
 api.add_resource(ExportPlanResource, "/api/export/plan")
 api.add_resource(AttributionChart, "/api/chart/attribution.png")

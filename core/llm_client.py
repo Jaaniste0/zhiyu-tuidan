@@ -226,6 +226,41 @@ def polish(facts: dict, timeout: float = 8.0) -> Optional[dict]:
     return _done(text, True, "数字与数词校验通过")
 
 
+def raw_chat(system: str, user: str, timeout: float = 25.0,
+             max_tokens: int = 1400, temperature: float = 0.2) -> Optional[str]:
+    """原样返回模型输出，不做数字闸门。
+
+    只给「补全行业知识」这类结构化任务用（core/industry/knowledge.py）：
+    那边要的是 JSON，校验靠结构化 schema 而不是数字白名单。
+    **对话回答的润色必须走 polish()**，不许从这里绕过去——
+    少一道闸门，迟早会有一句带假数字的口播稿被念出来。
+    """
+    if not available():
+        return None
+    sess = _session()
+    if sess is None:
+        return None
+    payload = {
+        "model": model_name(),
+        "messages": [{"role": "system", "content": system},
+                     {"role": "user", "content": user}],
+        "temperature": temperature,
+        "max_tokens": max_tokens,
+        "stream": False,
+    }
+    try:
+        r = sess.post(
+            os.environ.get("LLM_BASE_URL", DEFAULT_BASE).rstrip("/") + "/chat/completions",
+            headers={"Authorization": f"Bearer {os.environ['LLM_API_KEY']}",
+                     "Content-Type": "application/json"},
+            json=payload, timeout=timeout,
+        )
+        r.raise_for_status()
+        return (r.json()["choices"][0]["message"]["content"] or "").strip()
+    except Exception:  # noqa: BLE001
+        return None
+
+
 def stat() -> dict:
     """给状态接口与启动日志用。只报是否存在，不回显 key 的任何片段。"""
     has_key = bool(os.environ.get("LLM_API_KEY"))

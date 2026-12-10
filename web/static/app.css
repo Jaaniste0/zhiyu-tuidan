@@ -1911,3 +1911,79 @@ html.js .rv.in { opacity: 1; transform: none; }
 @media (prefers-reduced-motion: reduce) {
   .rv, html.js .rv { opacity: 1; transform: none; transition: none; }
 }
+
+/* ------------------------------------------------------------ 行业档案 */
+/* 顶栏那个小芯片：告诉商家「现在这套解释是按哪个行业来的」，点一下可换。
+   它必须一直在视野里——报告书里「一份骨架、多份档案」这句话，
+   在界面上就靠这一枚小按钮落地。 */
+.ind-chip {
+  display: inline-flex; align-items: center; gap: 6px;
+  padding: 5px 10px 5px 8px;
+  border: 1px solid var(--line);
+  border-radius: 999px;
+  background: #fff;
+  color: var(--ink-2);
+  font-size: 12.5px; font-family: inherit;
+  cursor: pointer;
+  transition: border-color .18s, background .18s;
+}
+.ind-chip:hover { border-color: var(--accent); background: var(--accent-soft); }
+.ind-chip svg { width: 13px; height: 13px; stroke-width: 1.8; opacity: .55; }
+.ind-dot {
+  width: 7px; height: 7px; border-radius: 50%;
+  background: var(--accent); flex: none;
+}
+.ind-src {
+  font-size: 10.5px; color: var(--accent);
+  background: var(--accent-soft);
+  padding: 1px 5px; border-radius: 4px;
+}
+.ind-src:empty { display: none; }
+
+.ind-mask {
+  position: fixed; inset: 0; z-index: 60;
+  background: rgba(31, 41, 51, .3);
+  display: none; align-items: center; justify-content: center;
+  padding: 24px;
+}
+.ind-mask.show { display: flex; }
+.ind-modal {
+  width: min(620px, 100%); max-height: min(78vh, 720px);
+  background: #fffdf9; border-radius: 14px;
+  border: 1px solid var(--line);
+  box-shadow: 0 24px 70px rgba(31, 41, 51, .22);
+  display: flex; flex-direction: column; overflow: hidden;
+}
+.ind-head {
+  display: flex; align-items: center; gap: 10px;
+  padding: 16px 18px 12px;
+  border-bottom: 1px solid var(--line-2);
+}
+.ind-head h3 { margin: 0; font-size: 15px; color: var(--ink); font-weight: 600; }
+.ind-head-sub { font-size: 11.5px; color: var(--muted); flex: 1; }
+.ind-body { padding: 14px 18px 18px; overflow: auto; }
+
+.ind-now {
+  border: 1px solid var(--line-2); border-radius: 10px;
+  padding: 12px 14px; background: #fff;
+  margin-bottom: 12px;
+}
+.ind-now-name { font-size: 14px; font-weight: 600; color: var(--ink); margin-bottom: 4px; }
+.ind-now-sub { font-size: 11.5px; color: var(--muted); line-height: 1.8; }
+
+.ind-list { display: grid; gap: 8px; }
+.ind-opt {
+  text-align: left; cursor: pointer; font-family: inherit;
+  border: 1px solid var(--line-2); border-radius: 10px;
+  background: #fff; padding: 10px 12px;
+  display: grid; gap: 2px;
+  transition: border-color .16s, background .16s;
+}
+.ind-opt:hover { border-color: var(--accent); }
+.ind-opt.on { border-color: var(--accent); background: var(--accent-soft); }
+.ind-opt b { font-size: 13px; color: var(--ink); font-weight: 600; }
+.ind-opt span { font-size: 11.5px; color: var(--ink-2); line-height: 1.7; }
+.ind-opt i { font-size: 10.5px; color: var(--muted); font-style: normal; }
+
+.ind-foot { margin-top: 14px; display: flex; align-items: center; gap: 12px; flex-wrap: wrap; }
+.ind-note { font-size: 11.5px; color: var(--muted); line-height: 1.8; flex: 1; min-width: 220px; }
