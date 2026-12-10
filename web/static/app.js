@@ -417,13 +417,31 @@
     box.innerHTML = "";
 
     var d = el("div", "dcard");
-    d.appendChild(el("h4", null, "<span>当前数据集</span><span>可替换</span>"));
+    d.appendChild(el("h4", null, "<span>当前数据集</span><span>" +
+      (r.mode === "append" ? "增量导入" : "可替换") + "</span>"));
     d.appendChild(el("div", null,
       "<div style='font-size:13px;font-weight:500;margin-bottom:4px'>" + esc(r.source || "—") + "</div>" +
       "<div style='font-size:12px;color:var(--muted);line-height:1.9'>" +
       "记录 " + (r.rows || 0).toLocaleString() + " 条 · 退货 " + (r.returns || 0).toLocaleString() + " 条<br>" +
       "识别周期 " + (r.periods || []).length + " 个 · 商品 " + (r.products || 0) + " 个<br>" +
-      "低置信样本 " + (r.low_conf || 0) + " 条 · 混因 " + (r.mixed || 0) + " 条</div>"));
+      "低置信样本 " + (r.low_conf || 0) + " 条 · 混因 " + (r.mixed || 0) + " 条" +
+      (r.stored_at ? "<br>入库时间 " + esc(r.stored_at) : "") + "</div>"));
+
+    // 两个入口而不是一个开关：商家点下去的时候，心里想的就是「这次是新数据」还是「这是上周那批」。
+    var acts = el("div", null, "");
+    acts.style.marginTop = "10px";
+    [["覆盖导入", "replace"], ["追加导入", "append"]].forEach(function (x) {
+      var b = el("button", "mini-btn", x[0]);
+      b.type = "button";
+      b.title = x[1] === "append"
+        ? "按订单号去重后并入现有数据；重复的订单不会入库两遍"
+        : "整份替换现有数据";
+      b.addEventListener("click", function () { pickFile(x[1]); });
+      acts.appendChild(b);
+    });
+    d.appendChild(acts);
+    d.appendChild(el("div", "note",
+      "追加按订单号去重，没有订单号的行按内容哈希判重——同一份文件重传两次不会翻倍。"));
     box.appendChild(d);
 
     // 4-2 观测点要的是「分析过程可复现」。这个项目的归因链是纯确定性的，
@@ -806,7 +824,7 @@
   var INTENT_CN = {
     overview: "整体概览", why: "单品归因", compare: "主因迁移", finance: "财务测算",
     advice: "整改建议", evidence: "证据检索", ab: "A/B 验证", dataset: "数据口径",
-    capability: "能力说明", chat: "日常对话", offtopic: "范围外"
+    capability: "能力说明", chat: "日常对话", offtopic: "范围外", multi: "综合问答"
   };
 
   function paintReceipt(rc) {
@@ -824,6 +842,25 @@
         (t.rows != null ? " · " + t.rows + " 行" : "") + "</span>"));
     });
     box.appendChild(d);
+
+    // 一句话里问了几件事时，把拆解结果摊开给用户看：每条子问题落到哪个意图、
+    // 绑定了哪个商品，一眼能对上是哪一问没答好。
+    if (rc.parts && rc.parts.length > 1) {
+      var sp = el("div", "dcard");
+      sp.appendChild(el("h4", null, "<span>问题拆解</span><span>" +
+        rc.parts.length + " 个模块</span>"));
+      rc.parts.forEach(function (x, i) {
+        var tag = (INTENT_CN[x.intent] || x.intent) +
+          (x.sku ? " · " + x.sku : "") + (x.reason ? " · " + x.reason : "");
+        sp.appendChild(el("div", "tool-line",
+          "<code>" + (i + 1) + "</code><span>" + esc(x.clause || "") + "</span>"));
+        sp.appendChild(el("div", "subtag", esc(tag)));
+      });
+      sp.appendChild(el("div", "note",
+        "拆句只用标点与连接词做依据，拆出来的每段各自独立计算，" +
+        "后段没提商品或原因时沿用前一段的——说的是同一件事，不该重新问一遍。"));
+      box.appendChild(sp);
+    }
 
     var e = el("div", "dcard");
     e.appendChild(el("h4", null, "<span>数据口径</span><span>" + rc.latency_ms + " ms</span>"));
@@ -1235,16 +1272,35 @@
   }
 
   /* ---------------------------------------------------------------- 上传 */
-  function uploadFile(file) {
+  // 上传有两种口径，区别只在服务端怎么处理已有的行：
+  //   replace 整份替换（第一次导入、或商家说要「按新表重来」）
+  //   append  增量追加（真实场景：每周导一次，上周的订单还在文件里）
+  // 做成两个入口而不是一个开关，是因为商家点下去的时候心里想的就是这两件事之一。
+  var UPLOAD_MODE = "replace";
+
+  function pickFile(mode) {
+    UPLOAD_MODE = mode || "replace";
+    $("#fileInput").click();
+  }
+
+  function uploadFile(file, mode) {
     if (!file) return;
+    mode = mode || "replace";
     var fd = new FormData();
     fd.append("file", file);
-    toast("正在解析 " + file.name);
+    fd.append("mode", mode);
+    toast(mode === "append" ? "正在追加 " + file.name : "正在解析 " + file.name);
     fetch("/api/dataset/upload", { method: "POST", body: fd })
       .then(function (r) { return r.json(); })
       .then(function (j) {
         if (!j.ok) return toast(j.error || "上传失败", true);
-        toast("已装载 " + j.data.report.rows + " 条记录");
+        var rep = j.data.report || {};
+        if (rep.mode === "append") {
+          toast("新增 " + (rep.added || 0) + " 条 · 跳过重复 " + (rep.skipped || 0) +
+            " 条 · 现共 " + (rep.rows || 0) + " 条");
+        } else {
+          toast("已装载 " + (rep.rows || 0) + " 条记录");
+        }
         S.state = j.data.state;
         S.period = S.state.current;
         paintChrome(); paintDash(); paintData();
@@ -1311,10 +1367,11 @@
       this.style.height = Math.min(168, this.scrollHeight) + "px";
     });
 
-    $("#uploadBtn").addEventListener("click", function () { $("#fileInput").click(); });
+    $("#uploadBtn").addEventListener("click", function () { pickFile("replace"); });
     $("#fileInput").addEventListener("change", function (e) {
-      if (e.target.files.length) uploadFile(e.target.files[0]);
+      if (e.target.files.length) uploadFile(e.target.files[0], UPLOAD_MODE);
       e.target.value = "";
+      UPLOAD_MODE = "replace";     // 用完复位：不带着上一次的选择进下一次
     });
 
     $$(".rail-btn[data-view]").forEach(function (b) {

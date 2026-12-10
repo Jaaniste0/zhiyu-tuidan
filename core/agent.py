@@ -21,6 +21,7 @@ import pandas as pd
 
 from core import advice as advice_mod
 from core import classifier, llm_client, metrics
+from core import multidispatch as multi
 
 PCT = lambda v: f"{v:.1f}%"
 MONEY = lambda v: f"{v:,.0f} 元"
@@ -107,6 +108,12 @@ DOMAIN_KW = sorted(
        "买家", "客服", "售后", "换货", "数据", "周期", "这周", "上周", "本周",
        "详情页", "尺码表", "生意", "经营", "销售", "业绩", "营业额", "gmv", "毛利"}
 )
+
+# 短语级白名单。理由见 _intent() 里的注释：单词「整体」「情况」在 GENERIC_KW 里
+# 被排掉了，只剩它们俩的问法会被误判越界。这里按短语补回来，粒度和上面的
+# 单词表正好相反——越具体越安全。
+SCOPE_PHRASES = ("整体情况", "总体情况", "大盘", "整体表现", "店里的情况",
+                 "店铺情况", "经营情况", "生意怎么样", "现在情况")
 
 # 打招呼、道谢、告别。这些不是业务问题，但也不该当成越界问题冷处理。
 CHITCHAT = {
@@ -219,7 +226,14 @@ class StoreAgent:
         # 范围闸门：先确认这句话是不是在问这家店的事，再谈问的是哪一类。
         # 不设这道闸，「今天天气怎么样」会因为「怎么样」命中而走整体概览，
         # 拿退货率去回答天气——宁可说不知道，也不能乱答。
-        in_scope = bool(sku or reason) or any(k in ql for k in DOMAIN_KW)
+        #
+        # 「整体」「情况」这两个词在 GENERIC_KW 里被排除了（它们任何话题都会出现），
+        # 结果「整体情况怎么样」这种最自然的问法反而被挡在门外。
+        # 这里用短语而不是单词补回来：只有「整体情况」连在一起才算业务信号，
+        # 单说「情况」仍然不算——否则「今天天气情况」又会漏进来。
+        in_scope = (bool(sku or reason)
+                    or any(k in ql for k in DOMAIN_KW)
+                    or any(k in ql for k in SCOPE_PHRASES))
         if not in_scope:
             kind = _chitchat_kind(ql)
             return ("chat", 0.9) if kind else ("offtopic", 0.9)
@@ -282,23 +296,19 @@ class StoreAgent:
     # ------------------------------------------------------------------ 主入口
     def ask(self, q: str, period: Optional[str] = None) -> dict:
         t0 = time.time()
+
+        # 一句里问了多件事时先拆开各答各的，再拼成一份回复。
+        # 放在最前面：拆不出来（绝大多数情况）就直接走原来的单意图路径，
+        # 保证常见问法的行为与延迟一字不变。
+        plan = self._plan_multi(q)
+        if plan:
+            return self._ask_multi(plan, period, t0)
+
         sku = self._resolve_sku(q)
         reason = self._resolve_reason(q)
         intent, conf = self._intent(q, sku, reason)
 
-        handler = {
-            "capability": self._ans_capability,
-            "dataset": self._ans_dataset,
-            "ab": self._ans_ab,
-            "finance": self._ans_finance,
-            "compare": self._ans_compare,
-            "advice": self._ans_advice,
-            "evidence": self._ans_evidence,
-            "why": self._ans_why,
-            "overview": self._ans_overview,
-            "chat": self._ans_chat,
-            "offtopic": self._ans_offtopic,
-        }.get(intent) or self._ans_overview
+        handler = self._handler(intent)
 
         try:
             blocks, receipt = handler(q, sku, reason, period)
@@ -317,6 +327,103 @@ class StoreAgent:
         receipt["entities"] = {"sku": sku, "reason": reason}
         return {"blocks": blocks, "receipt": receipt, "intent": intent,
                 "suggest": self._suggest(intent, sku, reason)}
+
+    def _handler(self, intent: str):
+        """意图 → 回答函数。ask 与 _ask_multi 共用一张表，避免两边各写一份。"""
+        return {
+            "capability": self._ans_capability,
+            "dataset": self._ans_dataset,
+            "ab": self._ans_ab,
+            "finance": self._ans_finance,
+            "compare": self._ans_compare,
+            "advice": self._ans_advice,
+            "evidence": self._ans_evidence,
+            "why": self._ans_why,
+            "overview": self._ans_overview,
+            "chat": self._ans_chat,
+            "offtopic": self._ans_offtopic,
+        }.get(intent) or self._ans_overview
+
+    # -------------------------------------------------------------- 多意图
+    def _plan_multi(self, q: str) -> List[dict]:
+        """把一句话拆成若干独立问题。拆不出两个不同的意图就返回空。"""
+        def has_signal(s: str) -> bool:
+            sl = s.lower()
+            return any(k in sl for k in DOMAIN_KW)
+
+        parts = multi.split_clauses(q, has_signal)
+        if len(parts) < 2:
+            return []
+
+        plan: List[dict] = []
+        prev_sku, prev_reason = None, None
+        for i, clause in enumerate(parts):
+            sku = self._resolve_sku(clause)
+            reason = self._resolve_reason(clause)
+            # 指代继承：本子句没提商品/原因时，沿用前面最近的。
+            # 「皮衣为什么退货高，能省多少钱」——第二问说的是同一件皮衣，
+            # 不继承的话它会去算全店，答案正确但答非所问。
+            if i > 0:
+                sku = sku or prev_sku
+                reason = reason or prev_reason
+            intent, conf = self._intent(clause, sku, reason)
+            if intent in ("chat", "offtopic"):
+                # 拆出来的客套话不单独成段，拼回去会让回复更啰嗦
+                continue
+            plan.append({"clause": clause, "intent": intent, "conf": conf,
+                         "sku": sku, "reason": reason})
+            prev_sku, prev_reason = sku, reason
+
+        plan = multi.merge_same(plan)
+        # 只剩一个问题时必须退回单意图路径：多意图的包装（编号标题、合并回执）
+        # 对单个问题只有噪声，而且会让延迟多出一次调度。
+        return plan[:multi.MAX_PARTS] if len(plan) >= 2 else []
+
+    def _ask_multi(self, plan: List[dict], period: Optional[str], t0: float) -> dict:
+        """逐个模块单独算，再把结果拼成一份带编号的回复。"""
+        blocks: List[dict] = []
+        tools: List[dict] = []
+        parts_meta: List[dict] = []
+
+        for i, item in enumerate(plan, start=1):
+            handler = self._handler(item["intent"])
+            try:
+                # 传子句而不是整句：检索类回答（证据）把 q 直接当 query 用，
+                # 整句进去会把「能省多少钱」这些词也塞进检索，反而召回不准。
+                b, rc = handler(item["clause"], item["sku"], item["reason"], period)
+            except Exception as e:  # noqa: BLE001
+                b = [h(f"{i} · 这一问没能算出来"),
+                     p(f"「{item['clause'][:20]}」这一步出错了，其余问题不受影响。"),
+                     note(f"意图 {item['intent']} · {e.__class__.__name__}: {e}")]
+                rc = self._receipt(item["intent"], [], "降级")
+            blocks.extend(self._number(blocks=b, no=i))
+            tools.extend(rc.get("tools") or [])
+            parts_meta.append({"clause": item["clause"], "intent": item["intent"],
+                               "confidence": item["conf"],
+                               "sku": (item["sku"] or {}).get("sku_id") if item["sku"] else None,
+                               "reason": item["reason"]})
+
+        receipt = self._receipt("multi", tools,
+                                f"拆成 {len(plan)} 个问题分别处理", extra={"parts": parts_meta})
+        receipt["latency_ms"] = int((time.time() - t0) * 1000)
+        receipt["intent_confidence"] = min(item["conf"] for item in plan)
+        receipt["entities"] = {"sku": plan[0]["sku"], "reason": plan[0]["reason"]}
+        first = plan[0]
+        return {"blocks": blocks, "receipt": receipt, "intent": "multi",
+                "suggest": self._suggest(first["intent"], first["sku"], first["reason"])}
+
+    def _number(self, blocks: List[dict], no: int) -> List[dict]:
+        """把模块的第一个标题改成「序号 · 原标题」，让回复读起来是分块的。
+
+        只改第一个 h：后面的标题是模块内部的层次，不该一起编号。
+        没有标题时插一个，避免两个模块的段落糊在一起分不清。
+        """
+        out = list(blocks)
+        for i, b in enumerate(out):
+            if b.get("t") == "h":
+                out[i] = {"t": "h", "v": f"{no} · {b.get('v', '')}"}
+                return out
+        return [h(f"{no} · 第 {no} 问")] + out
 
     def _suggest(self, intent: str, sku, reason) -> List[str]:
         base = ["为什么这款退货高？", "主因是怎么变的？", "能省多少钱？", "我现在该改哪里？"]

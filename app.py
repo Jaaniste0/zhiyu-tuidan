@@ -51,7 +51,8 @@ def _preload_dense_deps():
 threading.Thread(target=_preload_dense_deps, name="preload-sklearn", daemon=True).start()
 
 from core import agent as agent_mod  # noqa: E402  (顺序有意为之：先起预载线程)
-from core import charts, data_loader, llm_client, metrics, rag, report, staff
+from core import charts, data_loader, learned, llm_client, metrics, rag, report, staff
+from core import store as store_mod
 
 BASE = os.path.dirname(os.path.abspath(__file__))
 DATA = os.path.join(BASE, "data")
@@ -136,32 +137,128 @@ class State:
         self._memo = {}
         self.load_ms = {}
 
-    def load(self, source=None, filename="reviews_demo.csv"):
+    def load(self, source=None, filename="reviews_demo.csv", mode="replace"):
+        """
+        装载数据集。三条来源，优先级从高到低：
+
+            1. source 给了文件      → 解析、归因、写进存储后端（mode=replace/append）
+            2. 存储后端里有数据      → 直接读回来（重启恢复，不再重算归因）
+            3. 都没有                → 内置演示集
+
+        第 2 条是这次改的重点：早先上传的数据只在内存里，进程一重启就没了，
+        运维重启一次服务商家就得重传一遍。现在上传即落库，重启读回。
+        """
         with self.lock:
             t0 = time.time()
-            ds = data_loader.build_dataset(source, filename)
-            t1 = time.time()
-            retr = rag.build(ds["df"])
-            t2 = time.time()
-            ag = agent_mod.StoreAgent(ds["df"], retr)
-            ag.report = ds["report"]
-            ag.recent_confusion = ds["report"]["low_conf"]
+            store = store_mod.get_store()
 
-            self.df = ds["df"]
+            if source is None:
+                df, report = self._load_persisted(store)
+                t_parse = time.time() - t0
+            else:
+                ds = data_loader.build_dataset(source, filename)
+                t_parse = time.time() - t0
+                df, report = self._persist(store, ds, mode)
+
+            t1 = time.time()
+            retr = rag.build(df)
+            t2 = time.time()
+            ag = agent_mod.StoreAgent(df, retr)
+            ag.report = report
+            ag.recent_confusion = report.get("low_conf", 0)
+
+            self.df = df
             self.retriever = retr
             self.agent = ag
-            self.report = ds["report"]
+            self.report = report
             self.report["index_ms"] = int((t2 - t1) * 1000)
-            self.report["load_ms"] = int((t1 - t0) * 1000)
+            self.report["load_ms"] = int(t_parse * 1000)
             self.loaded_at = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-            self.source = ds["source_label"]
-            self.load_ms = {"parse": int((t1 - t0) * 1000), "index": int((t2 - t1) * 1000)}
+            self.source = report.get("source") or ""
+            self.load_ms = {"parse": int(t_parse * 1000), "index": int((t2 - t1) * 1000)}
             self.gen += 1
             self._memo.clear()
             # 出图依赖的 matplotlib 与稠密索引都是「迟早要用」的重活，
             # 放在后台线程里提前做完，主线程继续接请求。
             threading.Thread(target=_warm_charts, name="warm-charts", daemon=True).start()
-            return ds["report"]
+            return report
+
+    # ------------------------------------------------------------ 存储衔接
+    def _load_persisted(self, store):
+        """先试存储后端，没有再回演示集。顺带做一次模型版本体检。"""
+        try:
+            df = store.load()
+        except Exception as e:  # noqa: BLE001
+            log.warning("存储读取失败，退回演示集：%s: %s", e.__class__.__name__, e)
+            df = None
+
+        if df is None:
+            ds = data_loader.build_dataset()
+            rep = dict(ds["report"])
+            rep["storage"] = "demo"
+            rep["storage_rows"] = 0
+            return ds["df"], rep
+
+        meta = store.meta()
+        rep = meta.get("report")
+        if not isinstance(rep, dict):
+            rep = data_loader.refresh_report(df)
+        rep["storage"] = store.kind
+        rep["storage_rows"] = int(len(df))
+        rep["stored_at"] = meta.get("updated_at", "")
+
+        # 模型换过之后，库里存的是旧模型的判定。不重算的话「界面上的 100%」
+        # 和「实际跑出来的结论」会对不上——可复现性是这套系统的立身之本，
+        # 宁可多花几秒重算一遍，也不留这种不一致。
+        saved_sig = meta.get("model_sig", "")
+        now_sig = learned.signature()
+        if saved_sig and now_sig and saved_sig != now_sig:
+            t = time.time()
+            log.warning("模型已更新（%s → %s），重算库内归因…", saved_sig, now_sig)
+            data_loader.reclassify(df)
+            rep = data_loader.refresh_report(df, base=rep)
+            rep["reclassified"] = True
+            log.info("归因重算完成 %d 行 · %d ms", len(df), int((time.time() - t) * 1000))
+            try:
+                store.save(df, {"report": rep, "model_sig": now_sig})
+            except Exception as e:  # noqa: BLE001
+                log.warning("重算结果回写失败（不影响本次服务）：%s", e)
+        return df, rep
+
+    def _persist(self, store, ds, mode):
+        """把新数据写进存储。mode=append 时按订单号去重后合并。
+
+        写入 meta 的统一约定：{"report": 完整报表, "model_sig": 模型指纹}。
+        报表整块存而不是拆成扁平的 key，是为了读回来能原样交给前端——
+        拆开存的话，读的时候还得记得把它拼回去，迟早漏字段。
+        """
+        df, rep = ds["df"], dict(ds["report"])
+        sig = learned.signature()
+        try:
+            if mode == "append" and store.count() > 0:
+                added = store.append(df, {"report": rep, "model_sig": sig})
+                merged = store.load()
+                if merged is not None:
+                    df = merged
+                rep = data_loader.refresh_report(df, base=rep)
+                rep["mode"] = "append"
+                rep["added"] = added
+                rep["skipped"] = int(len(ds["df"]) - added)
+                # 合并后的报表要覆盖回去，否则下次启动读到的是「本次上传」的统计
+                store.save(df, {"report": rep, "model_sig": sig})
+            else:
+                store.save(df, {"report": rep, "model_sig": sig})
+                rep["mode"] = "replace"
+            rep["storage"] = store.kind
+            rep["storage_rows"] = int(len(df))
+        except Exception as e:  # noqa: BLE001
+            # 存不下去不能把整个上传打死：本次照样能分析，只是重启后会丢。
+            # 这种事必须让人知道，所以写进 report 的 notes，界面上能看到。
+            log.warning("写入存储失败（本次仅内存生效）：%s: %s", e.__class__.__name__, e)
+            rep.setdefault("notes", []).append(
+                f"数据未能持久化（{e.__class__.__name__}），重启服务后需要重新导入")
+            rep["storage"] = "memory-only"
+        return df, rep
 
     def ensure(self):
         """
@@ -422,6 +519,10 @@ LLM_TIMEOUT = float(os.environ.get("LLM_TIMEOUT_S", "8"))
 
 # 只给「有实打实结论可复述」的意图润色。日常对话、范围外、能力说明不润：
 # 这三类没有事实包，让模型张嘴就是给它机会编。
+#
+# multi（一句话问了好几件事）也不润：单个模块润一次要 N 次模型往返，延迟翻倍；
+# 整篇润一次又会把编号标题和分块结构抹平——拆开答的意义就没了。
+# 分段标题本身已经由规则拼好，不缺这一步。
 LLM_INTENTS = {"overview", "why", "compare", "finance", "advice", "ab",
                "evidence", "dataset"}
 
@@ -582,17 +683,22 @@ class UploadResource(Resource):
             return err(str(e), 400)
 
         raw = f.read()
+        # 替换还是追加：真实商家是「每周导一次」，不是「每次全量重传」。
+        # 追加时按订单号去重，上周的订单这次还在文件里也不会入库两遍。
+        mode = (request.form.get("mode") or "replace").strip().lower()
+        if mode not in ("replace", "append"):
+            return err("mode 只能是 replace 或 append", 400)
         t0 = time.time()
         try:
-            rep = STATE.load(io.BytesIO(raw), f.filename)
+            rep = STATE.load(io.BytesIO(raw), f.filename, mode=mode)
         except Exception as e:  # noqa: BLE001
             # 解析失败的完整堆栈进日志，给用户看的是能照着改的一句话。
             # 我们不把 Exception 原文直接甩到页面上——那里面有 pandas 的内部路径。
             log.warning("上传解析失败 file=%s size=%d err=%s: %s",
                         f.filename, len(raw), e.__class__.__name__, e)
             return err(_upload_reason(e), 400)
-        log.info("数据集已更换 file=%s rows=%d ms=%d",
-                 f.filename, rep["rows"], int((time.time() - t0) * 1000))
+        log.info("数据集已更换 file=%s mode=%s rows=%d ms=%d",
+                 f.filename, mode, rep["rows"], int((time.time() - t0) * 1000))
         return ok({
             "report": rep,
             "state": _state_payload(),
@@ -606,7 +712,17 @@ class ResetResource(Resource):
         guard = need("dataset")
         if guard:
             return guard
+        # 「退回演示集」要真的退回去：连库一起清，否则重启又回到那份上传的数据，
+        # 界面上写着「演示集」、实际跑的是商家数据，这种事没法解释。
+        cleared = 0
+        try:
+            store = store_mod.get_store()
+            cleared = store.count()
+            store.clear()
+        except Exception as e:  # noqa: BLE001
+            log.warning("清空存储失败：%s: %s", e.__class__.__name__, e)
         rep = STATE.load()
+        rep["cleared_rows"] = cleared
         return ok({"report": rep, "state": _state_payload()})
 
 
@@ -893,12 +1009,17 @@ class StaffResetResource(Resource):
 class HealthResource(Resource):
     def get(self):
         STATE.ensure()
+        try:
+            st = store_mod.get_store().health()
+        except Exception as e:  # noqa: BLE001
+            st = {"backend": "unknown", "ready": False, "error": e.__class__.__name__}
         return ok({
             "rows": len(STATE.df),
             "loaded_at": STATE.loaded_at,
             "source": STATE.source,
             "load_ms": STATE.load_ms,
             "dense_ready": STATE.retriever.matrix is not None if STATE.retriever else False,
+            "storage": st,
             "llm": llm_client.stat(),
         })
 

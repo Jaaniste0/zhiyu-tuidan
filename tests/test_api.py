@@ -185,9 +185,11 @@ def test_chat_sse_contract(client, login):
 
 
 # --------------------------------------------------------------------- 上传
-def _upload(client, filename: str, content: bytes):
-    return client.post("/api/dataset/upload",
-                       data={"file": (io.BytesIO(content), filename)},
+def _upload(client, filename: str, content: bytes, mode: str = ""):
+    form = {"file": (io.BytesIO(content), filename)}
+    if mode:
+        form["mode"] = mode
+    return client.post("/api/dataset/upload", data=form,
                        content_type="multipart/form-data")
 
 
@@ -268,6 +270,33 @@ def test_upload_too_large(owner):
         assert r.get_json()["ok"] is False
     finally:
         app_mod.app.config["MAX_CONTENT_LENGTH"] = old
+
+
+def test_upload_append_is_incremental(owner, _demo_dataset_restored):
+    """追加模式：同一份再传一次新增 0 条，多一条新订单只多 1 条。
+    这条路径是「每周导一次」的核心，不能只在脚本里验过。"""
+    first = _upload(owner, "shop.csv", DEMO_CSV.encode("utf-8"), mode="replace")
+    assert first.get_json()["data"]["report"]["rows"] == 3
+
+    again = _upload(owner, "shop.csv", DEMO_CSV.encode("utf-8"), mode="append")
+    rep = again.get_json()["data"]["report"]
+    assert rep["mode"] == "append"
+    assert rep["added"] == 0            # 重复订单不入库
+    assert rep["skipped"] == 3
+    assert rep["rows"] == 3
+
+    extra = DEMO_CSV.rstrip("\n") + "\nA004,是,毛领掉毛严重,质量问题,皮衣,W1\n"
+    more = _upload(owner, "shop_next_week.csv", extra.encode("utf-8"), mode="append")
+    rep = more.get_json()["data"]["report"]
+    assert rep["added"] == 1
+    assert rep["rows"] == 4             # 三条旧的 + 一条新的
+
+
+def test_upload_rejects_unknown_mode(owner):
+    """mode 写错要当场报错，而不是悄悄当成 replace 把数据覆盖掉。"""
+    r = _upload(owner, "shop.csv", DEMO_CSV.encode("utf-8"), mode="merge")
+    assert r.status_code == 400
+    assert "mode" in r.get_json()["error"]
 
 
 # --------------------------------------------------------------------- 错误兜底

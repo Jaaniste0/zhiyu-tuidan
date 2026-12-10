@@ -1,7 +1,7 @@
 """
 pytest 夹具。
 
-三件事必须在导入 app 之前定下来：
+四件事必须在导入 app 之前定下来：
 
 1. SECRET_KEY —— 否则 core/settings.py 会在项目根目录生成一个 .secret_key，
    跑一次测试就在工作区留下一个文件。
@@ -9,19 +9,29 @@ pytest 夹具。
    第 9 节离线验过，这里测的是接口与权限。
 3. 独立的 staff.db —— 测试会新建/删除员工，不能动 data/staff.db 里那三个
    演示账号（答辩演示还要用）。
+4. 独立的数据集库 —— 上传接口现在会落库（core/store），测试若不隔离，
+   跑一遍 pytest 就会把 data/dataset.db 换成测试里的三行 CSV，
+   下次启动服务看到的是测试数据。
 """
 
 from __future__ import annotations
 
 import os
+import tempfile
 
 os.environ.setdefault("SECRET_KEY", "test-only-secret-key-please-do-not-use-32")
 os.environ["LLM_ON"] = "0"
 os.environ.setdefault("ZY_LOG_LEVEL", "WARNING")
 
+# 存储后端也要隔离。必须在第一次 get_store() 之前设好——store 的工厂在
+# 调用时才读 ZY_DB_PATH，所以这里设完就生效。
+_DB_TMP = tempfile.mkdtemp(prefix="zyt-store-")
+os.environ["ZY_DB_PATH"] = os.path.join(_DB_TMP, "dataset.db")
+os.environ.setdefault("ZY_STORAGE", "sqlite")
+
 import pytest  # noqa: E402
 
-from core import security, staff as staff_mod  # noqa: E402
+from core import security, staff as staff_mod, store as store_mod  # noqa: E402
 
 
 @pytest.fixture(scope="session")
@@ -33,6 +43,8 @@ def client(tmp_path_factory):
 
     import app as app_mod  # noqa: E402  (放在环境变量之后)
 
+    # 每个会话从「库是空的」开始，走演示集那条路，与线上首次启动一致
+    store_mod.get_store().clear()
     app_mod.STATE.load()
     app_mod.app.config.update(TESTING=True)
     return app_mod.app.test_client()

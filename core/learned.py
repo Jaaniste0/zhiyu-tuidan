@@ -254,3 +254,16 @@ def meta() -> dict:
             return json.load(f)
     except Exception:  # noqa: BLE001
         return {}
+
+
+def signature() -> str:
+    """模型指纹：训练时间 + 特征数 + 温度。
+
+    用途是「库里的归因结果是哪个模型算的」。数据落库之后，模型一旦重训，
+    库里存的判定就和当前模型不一致了——不比对的话，界面写着 100%、
+    库里躺着旧模型的结论，两边谁也说不清哪个对。
+    """
+    m = meta()
+    if not m:
+        return ""
+    return f"{m.get('trained_at', '')}|{m.get('features', '')}|{m.get('temperature', '')}"

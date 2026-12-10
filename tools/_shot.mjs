@@ -481,6 +481,17 @@ async function main() {
     })()`, 4200);
   }
 
+  // 一句话问三件事：验「问题拆解」卡片与编号标题在真实页面里长什么样
+  if (scenario === "multiintent") {
+    await ev(`(() => {
+      const i = document.getElementById('input');
+      i.value = '为什么皮衣退货高？能省多少钱？';
+      document.getElementById('sendBtn').click();
+      return 1;
+    })()`, 5200);
+    await ev(`document.querySelector('#tabs button[data-tab="rc"]').click()`, 700);
+  }
+
   if (scenario === "evtab") {
     await ev(`(() => {
       const i = document.getElementById('input');

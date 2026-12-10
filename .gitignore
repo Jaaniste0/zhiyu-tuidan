@@ -27,3 +27,10 @@ Thumbs.db
 data/staff.db
 data/staff.db-wal
 data/staff.db-shm
+
+# 数据集库：运行时状态，不进仓库。
+# 里面是商家导入的订单 + 归因结果，属于「这台机器上的数据」而不是「代码」；
+# 进了仓库会让每次上传都显示为一个巨大的二进制改动。
+data/dataset.db
+data/dataset.db-wal
+data/dataset.db-shm

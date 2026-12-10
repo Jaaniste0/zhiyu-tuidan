@@ -344,6 +344,33 @@ html:not(.js) .pitch-more { opacity: 1; transform: none; }
 
 .btn-ghost:hover { border-color: #d8cdba; background: #fffdfa; }
 
+/* 回执栏里挂在主行下面的小字（问题拆解里每条子问题落到了哪个意图）。
+   左缩进对齐主行序号之后的位置，读起来是「序号 → 原话 → 判定」三层。 */
+.subtag {
+  margin: 2px 0 10px 27px;
+  font-size: 11.5px;
+  color: var(--muted);
+}
+
+/* 回执栏里用的小按钮（覆盖导入 / 追加导入）。
+   回执栏宽度只有 300 多像素，正常 .btn 的 10/16 padding 会把两个按钮挤成两行。 */
+.mini-btn {
+  display: inline-flex;
+  align-items: center;
+  padding: 5px 11px;
+  margin-right: 7px;
+  border: 1px solid var(--line);
+  border-radius: 7px;
+  background: #fff;
+  color: var(--ink-2);
+  font-size: 12px;
+  font-weight: 500;
+  transition: border-color .16s, background .16s, transform .12s;
+}
+
+.mini-btn:hover { border-color: #d8cdba; background: #fffdfa; }
+.mini-btn:active { transform: translateY(1px); }
+
 .hint-row {
   display: flex;
   align-items: center;
