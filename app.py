@@ -688,6 +688,35 @@ LLM_INTENTS = {"overview", "why", "compare", "finance", "advice", "ab",
                "evidence", "dataset"}
 
 
+def _industry_hint(q: str):
+    """这句话问的行业，和当前载入的数据是不是同一个。
+
+    为什么只做提示、不自动切：换档案要按新原因体系把整张表重算一遍，
+    而「一句话里出现奶茶」远不足以证明商家换生意了——他可能只是在对比、
+    或者随口举个例子。判断错了整屏数字跟着变，代价太大。
+    所以这里只给一句提示 + 一个按钮，换不换由人点。
+
+    真正自动的是另一件事：**上传的表**由 detect.detect() 三路打分决定用哪份档案，
+    用户不需要先做一道行业选择题。这两件事互不替代。
+    """
+    rep = STATE.report or {}
+    cur = rep.get("industry") or {}
+    try:
+        cur_key = cur.get("key") or industry.active().key
+        cur_name = cur.get("name") or industry.active().name
+    except Exception:  # noqa: BLE001
+        return None
+    hit = industry_detect.detect_text(q)
+    if not hit or hit["key"] == cur_key:
+        return None
+    return {
+        "key": hit["key"], "name": hit["name"], "words": hit["words"][:4],
+        "current_key": cur_key, "current_name": cur_name,
+        # 是不是内置演示集：决定提示里写「换一份演示数据」还是「算法变了但数字不变」
+        "demo": hit["key"] in data_loader.DEMOS,
+    }
+
+
 class ChatResource(Resource):
     """
     SSE 流式回答。
@@ -719,7 +748,10 @@ class ChatResource(Resource):
                     out["blocks"], q, out["intent"],
                     period or getattr(STATE.agent, "current", ""))
                 out["polish"] = llm_client.polish(facts, timeout=LLM_TIMEOUT)
+            out["industry_hint"] = _industry_hint(q)
             return ok(out)
+
+        hint = _industry_hint(q)
 
         def gen():
             yield _sse({"type": "start", "ts": int(time.time() * 1000)})
@@ -734,7 +766,8 @@ class ChatResource(Resource):
                 return
             calc_ms = int((time.perf_counter() - t_calc) * 1000)
             yield _sse({"type": "meta", "intent": res["intent"],
-                        "receipt": res["receipt"], "suggest": res["suggest"]})
+                        "receipt": res["receipt"], "suggest": res["suggest"],
+                        "hint": hint})
 
             blocks = res["blocks"]
             # 先把润色请求发出去，再慢慢推块——模型往返与流式节奏重叠，不叠加

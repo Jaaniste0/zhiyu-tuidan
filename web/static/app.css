@@ -868,6 +868,25 @@ html:not(.js) .pitch-more { opacity: 1; transform: none; }
   padding-left: 10px;
 }
 
+/* 「这句话问的像是另一个行业」：不是错误提示，是提示卡。
+   所以用中性底 + 细边 + 一个明确的动作按钮，不用红色。 */
+.blk.hint {
+  border: 1px dashed var(--line-2);
+  border-radius: 10px;
+  padding: 10px 12px;
+  background: rgba(250, 246, 240, .7);
+  display: grid; gap: 6px; justify-items: start;
+}
+.blk.hint .hint-t { font-size: 12.5px; font-weight: 600; color: var(--ink-2); }
+.blk.hint .hint-b { font-size: 11.5px; color: var(--muted); line-height: 1.75; }
+.hint-btn {
+  font-family: inherit; font-size: 11.5px; cursor: pointer;
+  padding: 4px 10px; border-radius: 7px;
+  border: 1px solid var(--accent); background: #fff; color: var(--accent);
+  transition: background .16s, color .16s;
+}
+.hint-btn:hover { background: var(--accent); color: #fff; }
+
 /* ------------------------------------------------------------------ 润色层 */
 /* 大模型只被允许改写措辞，所以视觉上必须与规则结论明确区分开：
    紫色调 + 独立徽章 +「校验通过 / 已拦截」标记，一眼能看出这段不是算出来的。 */
@@ -1968,8 +1987,36 @@ html.js .rv.in { opacity: 1; transform: none; }
   padding: 12px 14px; background: #fff;
   margin-bottom: 12px;
 }
-.ind-now-name { font-size: 14px; font-weight: 600; color: var(--ink); margin-bottom: 4px; }
+.ind-now-name { font-size: 14px; font-weight: 600; color: var(--ink); margin-bottom: 4px;
+  display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
 .ind-now-sub { font-size: 11.5px; color: var(--muted); line-height: 1.8; }
+.ind-warn { color: #a2622a; }
+
+/* 身份徽章：绿=系统自己判的，橙=人改的，灰=没判出来。
+   这是这块面板最先要回答的问题——「现在这档是我选的还是它选的」。 */
+.ind-badge {
+  font-size: 10.5px; font-weight: 500; line-height: 1;
+  padding: 4px 7px; border-radius: 999px;
+  border: 1px solid transparent;
+}
+.ind-badge[data-tone="auto"] { color: #1c7a52; background: rgba(28,122,82,.10); border-color: rgba(28,122,82,.20); }
+.ind-badge[data-tone="manual"] { color: #a2622a; background: rgba(162,98,42,.10); border-color: rgba(162,98,42,.22); }
+.ind-badge[data-tone="demo"] { color: #3b5f8a; background: rgba(59,95,138,.10); border-color: rgba(59,95,138,.20); }
+.ind-badge[data-tone="fallback"] { color: var(--muted); background: rgba(120,130,140,.10); border-color: rgba(120,130,140,.18); }
+.ind-conf { font-size: 10.5px; color: var(--muted); font-weight: 400; font-variant-numeric: tabular-nums; }
+
+/* 芯片上的点跟着身份变色，一眼能看出「这档是它自己判的」 */
+.ind-chip[data-by="manual"] .ind-dot { background: #c8843c; }
+.ind-chip[data-by="fallback"] .ind-dot { background: #9aa5ae; }
+.ind-chip[data-by="demo"] .ind-dot { background: #4a6f9c; }
+
+/* 列表里的「当前」标记，取代过去把当前项再描一遍红边的做法 */
+.ind-cur {
+  display: inline-block; margin-left: 6px; vertical-align: 1px;
+  font-size: 10px; font-style: normal; font-weight: 500; line-height: 1;
+  padding: 3px 5px; border-radius: 4px;
+  color: #fff; background: var(--accent);
+}
 
 .ind-list { display: grid; gap: 8px; }
 .ind-opt {

@@ -580,18 +580,34 @@
   // 换行业是「换一套解释口径」，不是换个皮肤：原因体系、整改建议、界面用词
   // 全跟着换，数字一个不动。所以这里把「当前是哪一份、怎么定下来的」
   // 直接摆在顶栏，点一下就换——商家不需要知道代码里有什么档案。
+  // 行业是「哪个」由系统判：上传时按商品名/类目/评价三路打分，
+  // 分不够就退回通用档案。用户唯一要做的是「判错了改一下」，不是先做题。
+  // 这里把那个状态做成看得见的东西：来源徽章 + 点的颜色。
+  var IND_SRC = {
+    auto:     { cn: "自动识别", tone: "auto" },
+    manual:   { cn: "手动指定", tone: "manual" },
+    demo:     { cn: "演示集自带", tone: "demo" },
+    fallback: { cn: "通用兜底", tone: "fallback" }
+  };
+
+  function indSrcInfo(by) {
+    return IND_SRC[by] || { cn: "沿用", tone: "fallback" };
+  }
+
   function paintIndustry() {
     var st = S.state, ind = st.industry || {}, p = prof();
     if (!$("#indName")) return;
     $("#indName").textContent = industryName();
-    var by = ind.decided_by;
+    var by = ind.decided_by || "fallback", info = indSrcInfo(by);
     var how = by === "auto" ? "从数据自动识别，置信度 " +
         (ind.confidence != null ? Number(ind.confidence).toFixed(2) : "—")
-      : by === "manual" ? "由你手动指定"
+      : by === "manual" ? "由你手动指定（原来判的是另一份，可再换回）"
       : by === "demo" ? "内置演示集自带"
       : by === "fallback" ? "信号不足，退回通用档案"
       : "当前会话沿用";
     $("#indChip").title = how + (p.desc ? "\n" + p.desc : "");
+    // 点的颜色说身份：绿=自己判的，橙=人改的，灰=没判出来
+    if ($("#indChip")) $("#indChip").dataset.by = info.tone;
     var src = p.source;
     $("#indSrc").textContent = src === "model" ? "含模型补全" :
       src === "cache" ? "含缓存补全" : "";
@@ -609,13 +625,30 @@
         body.innerHTML = "";
 
         var head = el("div", "ind-now");
-        head.appendChild(el("div", "ind-now-name", esc(d.active.name)));
+        var info = indSrcInfo(det.decided_by || "fallback");
+        var badge = el("span", "ind-badge", esc(info.cn));
+        badge.dataset.tone = info.tone;
+        badge.title = d.detected
+          ? "这一档是系统自己判出来的，不是你在列表里选的"
+          : "没有识别结果";
+        var nameRow = el("div", "ind-now-name");
+        nameRow.appendChild(badge);
+        nameRow.appendChild(el("span", null, esc(d.active.name)));
+        if (det.decided_by === "auto" && det.confidence != null) {
+          nameRow.appendChild(el("span", "ind-conf", "置信 " + Number(det.confidence).toFixed(2)));
+        }
+        head.appendChild(nameRow);
         head.appendChild(el("div", "ind-now-sub",
           "原因体系 " + esc((d.active.reasons || []).length) + " 类 · " +
           esc((d.active.reasons || []).slice(0, 4).map(function (x) { return x.name; }).join("、")) +
           ((d.active.reasons || []).length > 4 ? "…" : "")));
         if (det.evidence && det.evidence.length) {
           head.appendChild(el("div", "ind-now-sub", "识别依据：" + esc(det.evidence.join("；"))));
+        }
+        // 手动改过档时，把「系统原本判的」也留着说一句，否则看起来像系统判的就是它
+        if (det.key && det.key !== cur && det.name) {
+          head.appendChild(el("div", "ind-now-sub ind-warn",
+            "系统按数据判的是「" + esc(det.name) + "」，你改成了「" + esc(d.active.name) + "」"));
         }
         if (d.active.note) head.appendChild(el("div", "ind-now-sub", esc(d.active.note)));
         body.appendChild(head);
@@ -624,7 +657,9 @@
         (d.options || []).forEach(function (o) {
           var b = el("button", "ind-opt" + (o.key === cur ? " on" : ""));
           b.type = "button";
-          b.innerHTML = "<b>" + esc(o.name) + "</b><span>" + esc(o.desc || "") + "</span>" +
+          b.innerHTML = "<b>" + esc(o.name) +
+            (o.key === cur ? "<em class='ind-cur'>当前</em>" : "") +
+            "</b><span>" + esc(o.desc || "") + "</span>" +
             "<i>" + esc((o.reasons || []).length) + " 类原因 · " + esc(srcCN(o.source)) + "</i>";
           b.addEventListener("click", function () { switchIndustry(o.key, o.name); });
           list.appendChild(b);
@@ -791,6 +826,24 @@
           d.appendChild(e);
         });
         break;
+      case "hint":
+        // 「你问的像是另一个行业」——不说教，只摆事实 + 给一个按钮。
+        // 换不换由人点：一句话就动整份数据的归因口径，太贵了。
+        var h = b.v || {};
+        d = el("div", "blk hint");
+        d.innerHTML =
+          "<div class='hint-t'>这句话问的像是「" + esc(h.name || "") + "」</div>" +
+          "<div class='hint-b'>当前载入的是「" + esc(h.current_name || "") + "」的数据，" +
+          "上面的答案按这份档案的口径算。" +
+          ((h.words || []).length ? "<br>命中词：" + esc(h.words.join("、")) : "") +
+          (h.demo ? "<br>换成该行业的内置演示集可以直接看效果。" : "") + "</div>";
+        var hb = el("button", "hint-btn", "换到「" + (h.name || "") + "」");
+        hb.type = "button";
+        hb.addEventListener("click", function () {
+          if (h.key) switchIndustry(h.key, h.name);
+        });
+        d.appendChild(hb);
+        break;
       case "table":
         // 用 grid 行而不是 <table>：<tr> 上不能做 transform，
         // 想要「悬停玻璃底 + 轻微放大」就必须让每行是一个普通盒子。
@@ -930,6 +983,9 @@
               receipt = j.receipt;
               rec.receipt = receipt;
               if (j.suggest && S.sid === sid) paintSuggest(j.suggest);
+              // 问的行业和载入的数据不是一回事时，先把这句话摆出来，
+              // 免得用户把「按服装口径算出的答案」当成奶茶店的结论
+              if (j.hint) { if (first) { cursor.remove(); first = false; } show({ t: "hint", v: j.hint }); }
             } else if (j.type === "block") {
               if (first) { cursor.remove(); first = false; }
               show(j.block || { t: "p", v: "" });

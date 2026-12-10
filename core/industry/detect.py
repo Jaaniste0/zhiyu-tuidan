@@ -157,3 +157,73 @@ def detect(df: pd.DataFrame) -> dict:
 
 def build_profile(key: str) -> Profile:
     return industry.get(key)
+
+
+# ---------------------------------------------------------------- 从提问里读行业
+#: 提问里出现几个行业名词才算「像是在问另一个行业」。
+#: 定 1 而不是 2，是因为一句话里能出现两个行业名的概率极低，
+#: 而「奶茶店差评率怎么样」只出现一个「奶茶」，就该提示。
+MIN_TEXT_HITS = 1
+
+
+def _unique_terms(p: Profile, others: List[Profile]) -> List[str]:
+    """只属于这一门生意的关键词（别的档案词表里都没有）。
+
+    为什么要这一层：问「差评里太甜最多」时句子里的行业名词只有一个「差评」，
+    光靠别名判不出行业；而「太甜」只在餐饮的词表里出现，它本身就是强指向。
+    反过来「物流」「服务」「质量」这些每个行业都有的词，一律不算——
+    拿它们判行业，等于每句话都在命中所有档案。
+    """
+    mine = {w for table in p.lexicon.values() for w in table if w and len(w) >= 2}
+    if not mine:
+        return []
+    used = set()
+    for o in others:
+        for table in o.lexicon.values():
+            used |= {w for w in table if w}
+    return sorted(mine - used)
+
+
+def detect_text(text: str) -> Optional[dict]:
+    """从一句提问里判断「用户在说的像是哪个行业」。
+
+    和 score_all 的区别：那边看的是表（商品名/类目/评价），这里只有一句话。
+    信号分两类：行业名词（别名/类目，最硬）与**专属关键词**（只有这门生意有的词，
+    如「太甜」「掉毛」）。通用词（物流、服务、质量）刻意不算——它们每句都命中。
+
+    返回 None 表示「这句话看不出行业」，或者「看不出的程度还不足以推翻当前档案」。
+    调用方拿它做的是**提示**，不是自动换档：一句话就换掉商家整份数据的归因口径，
+    风险远大于收益。要换由用户点一下。
+    """
+    q = (text or "").strip()
+    if len(q) < 2:
+        return None
+    profiles = [industry.get(k) for k in industry.keys() if k != "general"]
+    rows = []
+    for p in profiles:
+        vocab = list(dict.fromkeys(list(p.aliases) + list(p.categories)))
+        hit_words = [w for w in vocab if w and w in q]
+        others = [o for o in profiles if o.key != p.key]
+        own_words = [w for w in _unique_terms(p, others) if w in q]
+        if not hit_words and not own_words:
+            continue
+        # 长词优先：同时命中「咖啡」和「咖啡店」时，命中的字越多越说明说得具体。
+        # 别名/类目按原样计分，专属词打七折——它比商品名软一档。
+        strength = sum(min(4, len(w)) for w in hit_words) + \
+            0.7 * sum(min(4, len(w)) for w in own_words)
+        rows.append({"key": p.key, "name": p.name,
+                     "words": list(dict.fromkeys(hit_words + own_words))[:6],
+                     "hits": len(hit_words) + len(own_words),
+                     "score": round(strength, 1)})
+    if not rows:
+        return None
+    rows.sort(key=lambda r: (r["score"], r["hits"]), reverse=True)
+    top = rows[0]
+    if top["hits"] < MIN_TEXT_HITS:
+        return None
+    second = rows[1]["score"] if len(rows) > 1 else 0.0
+    # 两个行业得分打平（「奶茶和皮衣哪个退货高」）时不提示——用户是在对比，不是问错
+    if second and abs(top["score"] - second) < 1e-6:
+        return None
+    top["runner"] = rows[1]["name"] if len(rows) > 1 else ""
+    return top

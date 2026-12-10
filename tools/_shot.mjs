@@ -288,6 +288,16 @@ async function main() {
     })()`, 3400);
   }
 
+  if (scenario === "crossind") {
+    // 数据是服装、问题问的是奶茶：验「你问的像是另一个行业」那张提示卡。
+    // 提示卡排在回答前面（先说口径，再读数字），所以截完要滚回顶部。
+    await ev(`(() => {
+      document.getElementById('input').value = '奶茶店的差评率怎么样';
+      document.getElementById('sendBtn').click(); return 1;
+    })()`, 3400);
+    await ev(`(() => { const c = document.getElementById('chat'); c.scrollTop = 0; return 1; })()`, 600);
+  }
+
   if (scenario === "fin") {
     await ev(`document.querySelector(".rail-btn[data-view='fin']").click()`, 1400);
   }

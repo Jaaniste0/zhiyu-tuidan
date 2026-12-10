@@ -220,3 +220,58 @@ def test_enrich_discards_foreign_reason_codes():
     }, base)
     assert "SIZE" not in patch["lexicon"]
     assert "TASTE" in patch["lexicon"]
+
+
+# ---------------------------------------------------------------- 从提问里读行业
+# 这一组测的是「不做选择题」的另一半：上传时按表判，提问时按句子判。
+# 判出来的结果只用来**提示**，从不自动换档——所以下面每条都只断言
+# 「有没有提示 / 提的是哪一行」，不涉及任何数字。
+
+def test_detect_text_reads_industry_from_alias():
+    industry.activate("apparel")
+    assert det_mod.detect_text("为什么皮衣退货高")["key"] == "apparel"
+    food = det_mod.detect_text("奶茶店的差评率怎么样")
+    assert food["key"] == "food"
+    assert "奶茶" in food["words"]
+
+
+def test_detect_text_reads_industry_from_exclusive_term():
+    """句子里没有行业名词，只有本行专属的问题词（太甜/掉毛）时也要认得出。"""
+    industry.activate("apparel")
+    assert det_mod.detect_text("为什么差评里太甜最多")["key"] == "food"
+    assert det_mod.detect_text("掉毛问题严重吗")["key"] == "apparel"
+
+
+def test_detect_text_ignores_common_terms_and_smalltalk():
+    """通用词（能省多少钱）与闲聊不该被判成任何行业，否则每句话都在弹提示。"""
+    industry.activate("apparel")
+    assert det_mod.detect_text("能省多少钱") is None
+    assert det_mod.detect_text("今天天气怎么样") is None
+    assert det_mod.detect_text("") is None
+
+
+def test_detect_text_refuses_when_two_industries_tie():
+    """一句话同时点名两个行业（在做对比）时不提示——那不是问错行业。"""
+    industry.activate("apparel")
+    assert det_mod.detect_text("奶茶和皮衣哪个退货高") is None
+
+
+def test_chat_returns_hint_only_on_mismatch(client):
+    """接口层：提示只在「问的行业 ≠ 载入的行业」时出现，且不改变答案本身的数字。
+
+    不借 laoban 的账号：别的用例会改口令，跑到这里就成了顺序依赖。
+    这里临时开一个号，用完就留在测试自己的 staff.db 里（会话级临时库）。
+    """
+    from core import staff as staff_mod
+    rec = staff_mod.create("提示测试", "owner", "hintprobe", by="pytest")
+    r = client.post("/api/login", json={"username": "hintprobe",
+                                        "password": rec["password"]})
+    assert r.status_code == 200
+    same = client.post("/api/chat", json={"q": "为什么皮衣退货高", "stream": False}).get_json()["data"]
+    assert same["industry_hint"] is None
+    other = client.post("/api/chat", json={"q": "奶茶店的差评率怎么样", "stream": False}).get_json()["data"]
+    assert other["industry_hint"]["key"] == "food"
+    assert other["industry_hint"]["current_key"] == "apparel"
+    # 提示归提示，不动数据：当前档案仍是服装，要换得用户自己点
+    st = client.get("/api/dataset/industry").get_json()["data"]
+    assert st["active"]["key"] == "apparel"
