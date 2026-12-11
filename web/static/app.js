@@ -951,7 +951,10 @@
       rec.blocks.push(b);
       if (S.sid === sid) {
         var node = renderBlock(b);
-        node.style.animationDelay = "0ms";
+        // 服务器不再按块 sleep：Windows 的定时器粒度是 15.6 ms，想睡 13.8 ms
+        // 实际睡 31 ms，14 块的回答光等待就有半秒。逐条出现的观感放到这里做——
+        // 每块错开 35 ms、总延迟封顶 200 ms，长回答不会越拖越久，也不占网络时间。
+        node.style.animationDelay = Math.min(rec.blocks.length * 35, 200) + "ms";
         wrap.body.appendChild(node);
         scrollBottom();
       }
@@ -993,6 +996,9 @@
               if (first) { cursor.remove(); first = false; }
               if (receipt) receipt.llm = j;
               show({ t: "polish", v: j });
+              // 润色是 done 之后才到的（不然整轮要被那 1 秒多的模型往返拖住），
+              // 所以要再存一次，否则刷新后这一张「口播版结论」会丢。
+              saveSessions();
             } else if (j.type === "error") {
               if (first) { cursor.remove(); first = false; }
               show({ t: "note", v: j.message || "出错了，重试一次。" });

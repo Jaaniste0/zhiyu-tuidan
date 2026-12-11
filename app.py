@@ -661,16 +661,17 @@ def _sse(payload) -> str:
     return "data: " + json.dumps(payload, ensure_ascii=False) + "\n\n"
 
 
-# 块间留一点间隔，让回答是「一条条出来」而不是一次性糊上去。
-# 30-45 ms 是试出来的：再快就看不出是流式，再慢就变成等。
-# 首块不受影响——第一句永远是立即到的。
-STREAM_GAP = float(os.environ.get("STREAM_GAP_MS", "40")) / 1000.0
-
-# 但固定 40 ms 有个毛病：回答越长，末端越慢。一轮 13 个块就是 520 ms 的纯等待，
-# 比计算本身（25 ms）贵二十倍，用户最后一条要等到半秒后才出来。
-# 所以给每一轮一个总预算，按块数平摊：块多的时候每块间隔变小，
-# 观感仍是逐条出现，但整轮的下限被钉在预算上。
-STREAM_BUDGET = float(os.environ.get("STREAM_BUDGET_MS", "180")) / 1000.0
+# 块间间隔：默认 0，也就是「一次推完」。
+#
+# 以前这里是 40 ms（另有 180 ms 总预算按块数平摊），本意是让回答一条条出现。
+# 实测发现两件事：一是 Windows 的定时器粒度是 15.6 ms，想睡 13.8 ms 实际会睡
+# 31 ms，14 个块的回答光等待就 520 ms；二是这段等待纯粹占着网络连接，与计算
+# 无关（同样的回答，间隔设 0 时末块 34 ms 到达）。
+# 逐条出现的观感已经由前端做（每块 35 ms 错峰、总延迟封顶 200 ms），
+# 那件事不阻塞发送，也不受操作系统时钟粒度影响。
+# 想恢复服务端节流（比如录屏要慢一点），STREAM_GAP_MS / STREAM_BUDGET_MS 调回即可。
+STREAM_GAP = float(os.environ.get("STREAM_GAP_MS", "0")) / 1000.0
+STREAM_BUDGET = float(os.environ.get("STREAM_BUDGET_MS", "0")) / 1000.0
 
 # --------------------------------------------------------------------- 润色层
 # 规则引擎算完立刻推全部块（首块 0.6 ms），大模型润色走的是「后补一句」的路子：
@@ -797,7 +798,14 @@ class ChatResource(Resource):
                 if i + 1 < len(blocks) and gap > 0:
                     time.sleep(gap)
 
-            # 润色结果作为独立事件后补。超时就不推——少一句话比多等一句好。
+            # 先宣告这一轮结束，再去等润色。
+            #
+            # 以前 done 是在 th.join() 之后发的，于是整轮被那 1.3-1.9 秒的模型往返
+            # 拖住：块 30 ms 就推完了，但输入框一直锁着、回执不出现，用户以为还在算。
+            # 现在 done 紧跟最后一个块，润色作为独立事件后补——它本来就是一个独立
+            # 卡片（「口播版结论」），不参与正文，晚到不影响读。
+            yield _sse({"type": "done", "elapsed_ms": calc_ms})
+
             if th is not None:
                 th.join(timeout=LLM_TIMEOUT + 1.0)
                 r = box.get("r")
@@ -811,7 +819,6 @@ class ChatResource(Resource):
                                 "ms": int(LLM_TIMEOUT * 1000),
                                 "model": llm_client.model_name()})
 
-            yield _sse({"type": "done", "elapsed_ms": calc_ms})
             yield "data: [DONE]\n\n"
 
         resp = Response(stream_with_context(gen()), mimetype="text/event-stream")

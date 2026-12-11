@@ -184,6 +184,37 @@ def test_chat_sse_contract(client, login):
     assert isinstance(done["elapsed_ms"], int) and done["elapsed_ms"] >= 0
 
 
+def test_stream_done_is_not_blocked_by_polish(client, login, monkeypatch):
+    """`done` 必须紧跟末块，不能被润色的模型往返拖住。
+
+    以前 done 是在 polish 线程 join 之后才发的：正文 30 ms 就推完了，输入框却锁到
+    1.1-1.7 s，用户以为还在算。这条用例用一个「故意慢 0.4 s」的假润色把这个顺序钉住。
+    """
+    import time
+
+    from app import llm_client
+
+    monkeypatch.setattr(llm_client, "enabled", lambda: True)
+    monkeypatch.setattr(llm_client, "model_name", lambda: "test-model")
+
+    def slow_polish(facts, timeout=8.0):
+        time.sleep(0.4)
+        return {"text": "假润色", "accepted": True, "reason": "测试",
+                "ms": 400, "model": "test-model"}
+
+    monkeypatch.setattr(llm_client, "polish", slow_polish)
+    login()
+
+    r = client.post("/api/chat", json={"q": "为什么皮衣退货高？", "stream": True})
+    raw = r.get_data(as_text=True)
+    seq = [json.loads(ln[6:])["type"] for ln in raw.splitlines() if ln.startswith("data: {")]
+
+    assert "polish" in seq, "假润色应该被调用到，否则这条用例什么都没测"
+    assert seq.index("done") < seq.index("polish"), \
+        f"done 落在 polish 之后，整轮又被润色拖住了：{seq}"
+    assert raw.rstrip().endswith("data: [DONE]")
+
+
 # --------------------------------------------------------------------- 上传
 def _upload(client, filename: str, content: bytes, mode: str = ""):
     form = {"file": (io.BytesIO(content), filename)}
