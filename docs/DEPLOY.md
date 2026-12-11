@@ -195,13 +195,14 @@ HTTPS 用阿里云控制台的免费证书（下载 nginx 格式，填 `ssl_cert
 | `staff.db` | 员工账号 | 要（丢了等于所有人重新开号） |
 | `dataset_meta.json` | 演示集装载时的元信息快照（`.db` 里也有一份） | 可不备 |
 | `industry_cache/` | 行业知识补全的产物（每个行业一份 json，带输入指纹） | 不用（可重建，见 3.4） |
-| `reviews_demo.csv` / `_ground_truth.csv` | 演示集与标注真值，随代码走 | 不用（在 git 里） |
+| `reviews_demo.csv` / `_ground_truth.csv` | 服装演示集与标注真值，随代码走 | 不用（在 git 里） |
+| `reviews_demo_food.csv` / `_ground_truth_food.csv` | 茶饮演示集与标注真值（切行业时会用到） | 不用（在 git 里） |
 | `model.npz` / `model.json` | 训练好的归因模型，随代码走 | 不用（`tools/train_model.py` 可重建） |
 | `accounts.json` | 账号初始模板 | 不用 |
 
 代码与数据的分界很明确：**`data/` 里以 `.db` 结尾的两个文件是状态，其余是资产**。所以升级代码时 `git pull` 不会碰到数据，备份也只需要盯这两个文件。
 
-> 顺带回答一个常见疑问：`tests/` 里没有任何数据。测试用的真值在 `data/_ground_truth.csv`，演示集在 `data/reviews_demo.csv`。
+> 顺带回答一个常见疑问：`tests/` 里没有任何数据。评测用的真值在 `data/_ground_truth.csv`（服装）与 `data/_ground_truth_food.csv`（茶饮），演示集是同目录下的两份 `reviews_demo*.csv`。
 
 ### 3.2 备份
 
