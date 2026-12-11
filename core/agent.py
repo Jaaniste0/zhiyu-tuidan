@@ -932,7 +932,11 @@ class StoreAgent:
                                period=period or self.current,
                                label=reason)
         blocks = [h("检索证据")]
-        blocks.append(note(f"混合检索：BM25 召回 + 字符级向量召回，RRF 融合。命中 {len(hits)} 条。"))
+        # 口径不复述硬编码的文案：检索配置真改了，这里跟着改，不会图和说明对不上
+        info = self.rag.info() if self.rag else {}
+        blocks.append(note(
+            f"混合检索：BM25 + {info.get('dense', '字符向量')}，{info.get('fusion', 'RRF')}；"
+            f"按原因词表扩展查询、头部再按字串覆盖度重排。命中 {len(hits)} 条。"))
         if not hits:
             blocks.append(p("这个条件下没有召回结果，可以换个说法，或者放开周期限制。"))
         for e in hits:

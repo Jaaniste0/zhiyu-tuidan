@@ -22,12 +22,30 @@
     （BM25 独有 2 条、稠密独有 1 条），因为它们本质都是字面匹配，冗余度高。
     保留双路的理由只有两条：它不更差；以及会话语气的长 query 上稠密路能兜一点
     碎片召回（这条尚未量化，别当结论用）。真要提上去，下一步是加精排，不是继续调 k。
+
+后来做的事（tools/retrieval_bench.py，三档语料 300 / 1,500 / 3,011 条）
+    1. 加了「查询扩展」：生产调用几乎都带 label，等于告诉系统要找哪一类，
+       于是把该原因的高权重同类词以 0.45 的权重补进查询。类别纯度 77.8%→100%
+       （300 条）/ 92.6%→100%（1,500 与 3,011），前 5 全落空 6/27→0/27。
+       这是这一轮唯一真正把指标拉开的一步，也说明瓶颈在「查询怎么说」，
+       不在「融合公式怎么算」。
+    2. 加了二阶段精排：拿融合后的前 60 条重算一次字符覆盖度，按 0.65/0.35 混合。
+       指向性 MRR 0.817→0.853 / 0.732→0.740 / 0.737→0.746，召回不掉。
+    3. 扫描了小库直读（不建索引、全量精确覆盖）：三档语料上**质量全面更低**
+       （指向 MRR 0.786 / 0.543 / 0.562），延迟也没赢（1.7ms 只在 300 条那档略快，
+       1,500 与 3,011 反而更慢）。所以没采用，代码留着但默认不走，
+       只为让这个「小库该不该换一套」的问题随时可复现。
+    4. BM25 权重 1.5（加权 RRF）：三档都不比等权差，300 条那档 Recall@5 +1.6pt。
+
+也就是说：混合检索这个架子留着，但真正干活的是「查询侧扩展 + 头部重排」；
+稠密路今天贡献有限，它的价值在于以后换成语义向量时接口不用动。
 """
 
 from __future__ import annotations
 
 import copy
 import math
+import os
 import re
 import time
 from collections import Counter
@@ -39,6 +57,32 @@ import pandas as pd
 
 _NORM_RE = re.compile(r"[\s，。、；：！？,.;:!?\"'“”‘’（）()【】\[\]…—\-~]")
 RRF_K = 60
+
+# ---- 查询扩展 ---------------------------------------------------------------
+# 生产里几乎每次检索都带着 label（「看尺码的差评原文」→ label=SIZE），
+# 这等于告诉系统「你要找的是哪一类」。既然知道，就把这一类的高权重词
+# 补进查询：把「尺码」扩成「尺码 偏小 偏大 穿不进 换大一码…」。
+# 扩展词权重压到 0.45 —— 它提供的是方向，不是二等价的证据；
+# 给满权重会让每个原因的查询都变成「该原因词表」，排名退化成按词表覆盖率排。
+EXPAND_WEIGHT = 0.45
+EXPAND_CAP = 14
+EXPAND_MIN_W = 1.5
+
+# ---- 二阶段精排 -------------------------------------------------------------
+# 一阶段的 RRF 只用了名次，没有再看「这段文字到底覆没覆盖问题里的字串」。
+# 所以拿前 POOL 条做一次覆盖度重排：query 的 2-3gram 有多少真的出现在这条里。
+# 这一步修的是 RRF 的老毛病——高 idf 的单个词能把不相关的句子顶上来。
+RERANK_POOL = 60
+RERANK_MIX = 0.35          # 最终分 = 0.65 × 融合分 + 0.35 × 覆盖度
+
+# ---- 小库直读 ---------------------------------------------------------------
+# 语料小到几百条时，倒排索引带来的加速在绝对值上是零（都是亚毫秒），
+# 但「建索引」这件事本身有成本（sklearn 冷导入、矩阵构建）。
+# 所以小库走全量扫描：不建倒排、不算 idf，直接对每条算字符覆盖度。
+# 质量上它比 BM25 更"字面"，对短查询更准；是否真的更好，由
+# tools/retrieval_bench.py 在 300 / 1,500 / 7,380 三档语料上实测决定。
+SCAN_MAX_DOCS = int(os.environ.get("ZY_RAG_SCAN_MAX", "600"))
+DEFAULT_MODE = os.environ.get("ZY_RAG_MODE", "hybrid")     # hybrid | scan（scan 仅用于对照实验）
 
 # 只在「查询侧」过滤的疑问词与功能词。
 # 不过滤会把「为什么」里的「什么」当成稀有强信号——它在语料里只出现在几句
@@ -100,6 +144,21 @@ class HybridRetriever:
         self._idf = {t: math.log(1 + (self.n - f + 0.5) / (f + 0.5)) for t, f in df_count.items()}
         self._qcache: Dict[tuple, List[dict]] = {}
 
+        # 归一化后的原文：精排算覆盖度、小库直读都直接用它，避免每次重算正则
+        self.norm_docs: List[str] = [_NORM_RE.sub("", d).lower() for d in self.docs]
+
+        # 小库直读的开关。auto 时按语料规模自己选；也可以强制其中一种来对照。
+        self.mode = DEFAULT_MODE
+        if self.mode == "auto":
+            self.mode = "scan" if self.n <= SCAN_MAX_DOCS else "hybrid"
+        self.opt_expand = True
+        self.opt_rerank = True
+        # 两路融合时 BM25 的倍数。1.0 是等权；BM25 在字面命中上更准，
+        # 加权能把它的话语权提上来，但太大会把稠密路架空（见 bench 的扫参表）。
+        # 1.5 是 tools/retrieval_bench.py 在三档语料上选出来的：三档都不比等权差，
+        # 300 条那档的指向 Recall@5 还高了 1.6 个点。
+        self.opt_w_sparse = 1.5
+
         # 稠密路要 sklearn，冷导入约 3.3 秒。BM25 已经可用，把稠密索引放后台线程建，
         # 服务先起来，等第一次真正用到稠密召回时再 join——用户从登录页走到提问
         # 通常要几秒，这段时间足够建完。
@@ -146,7 +205,8 @@ class HybridRetriever:
         self._dense_thread = None
 
     # ------------------------------------------------------------------ BM25
-    def _bm25(self, query: str) -> np.ndarray:
+    def _bm25(self, query: str, weights: Optional[Dict[str, float]] = None) -> np.ndarray:
+        """BM25。weights 给某个词单独的倍数（查询扩展用：原词 1.0、扩展词 0.45）。"""
         k1, b = 1.2, 0.35
         q = _query_terms(query)
         scores = np.zeros(self.n)
@@ -157,10 +217,13 @@ class HybridRetriever:
             post = self.postings.get(t)
             if post is None:
                 continue
+            w = 1.0 if not weights else float(weights.get(t, 1.0))
+            if w <= 0:
+                continue
             idx, f = post
             idf = self._idf.get(t, 0.0) * (1 + 0.15 * max(0, len(t) - 2))
             norm = f + denom_base + k1 * b * self.dls[idx] / (self.avgdl or 1)
-            scores[idx] += idf * (f * (k1 + 1)) / norm
+            scores[idx] += w * idf * (f * (k1 + 1)) / norm
         return scores
 
     # ------------------------------------------------------------------ 稠密
@@ -175,6 +238,91 @@ class HybridRetriever:
         return (self.matrix @ qv.T).toarray().ravel()
 
     # ------------------------------------------------------------------ 融合
+    def _expand(self, label: Optional[str]) -> List[str]:
+        """按 label 取该原因的高权重同类词，用于查询扩展。
+
+        只认当前档案（换行业就换词表），拿不到就返回空——扩展是加分项，
+        不该成为依赖项：档案缺失、label 不在体系里，检索照常跑。
+        """
+        if not label:
+            return []
+        try:
+            from core import industry
+            lex = (industry.active().lexicon or {}).get(label) or {}
+        except Exception:  # noqa: BLE001
+            return []
+        words = [w for w, wt in sorted(lex.items(), key=lambda kv: (-kv[1], kv[0]))
+                 if wt >= EXPAND_MIN_W and 2 <= len(w) <= 8]
+        return words[:EXPAND_CAP]
+
+    def _qgrams(self, query: str) -> List[str]:
+        """查询的 2-3gram（去掉疑问词），精排与直读都用这一份。
+
+        注意是先按「整词」删再加单字过滤：QUERY_STOP 里既有「什么」这样的双字词，
+        也有「的」这样的单字。只做单字过滤删不掉「为什么」，覆盖度会被功能词
+        占掉一大截，精排就变成了「谁的语气词多谁靠前」。
+        """
+        t = _NORM_RE.sub("", str(query or "")).lower()
+        for w in sorted(QUERY_STOP, key=len, reverse=True):
+            if len(w) >= 2 and w in t:
+                t = t.replace(w, "")
+        t = "".join(ch for ch in t if ch not in QUERY_STOP)
+        if len(t) < 2:
+            return []
+        grams = [t[i:i + 2] for i in range(len(t) - 1)]
+        if len(t) >= 3:
+            grams += [t[i:i + 3] for i in range(len(t) - 2)]
+        return list(dict.fromkeys(grams))
+
+    def _coverage(self, grams: List[str], idx: int) -> float:
+        if not grams:
+            return 0.0
+        d = self.norm_docs[idx]
+        hit = sum(1 for g in grams if g in d)
+        return hit / len(grams)
+
+    def _rerank(self, fused: Dict[int, float], grams: List[str],
+                pool: int = RERANK_POOL) -> Dict[int, float]:
+        """对融合后的前 pool 条做覆盖度重排，其余保持原分（分数已很小，不影响头部）。
+
+        为什么要重排而不是把覆盖度直接加进 RRF：RRF 的分数是 1/(k+rank) 这种
+        人工尺度，两者相加得先归一化，而归一化会随查询变化漂移。只在头部
+        做一次线性混合，比改融合公式好控。
+        """
+        if not grams or not fused:
+            return fused
+        top = sorted(fused.items(), key=lambda kv: kv[1], reverse=True)[:pool]
+        if not top:
+            return fused
+        mx = max(s for _, s in top) or 1.0
+        out = dict(fused)
+        for idx, s in top:
+            cov = self._coverage(grams, idx)
+            out[idx] = (1 - RERANK_MIX) * (s / mx) + RERANK_MIX * cov
+        return out
+
+    def _scan_all(self, query: str) -> np.ndarray:
+        """小库直读：不建倒排、不算 idf，对每条原文直接算字符覆盖度。
+
+        分数 = 0.75 × 2-3gram 覆盖率 + 0.25 × 整串命中（0/1）。
+        整串命中给的是「用户原话确实在这一条里」的强信号，覆盖率负责兜模糊。
+        """
+        grams = self._qgrams(query)
+        scores = np.zeros(self.n)
+        if not grams:
+            return scores
+        needle = _NORM_RE.sub("", query or "").lower()
+        for i, d in enumerate(self.norm_docs):
+            hit = 0
+            for g in grams:
+                if g in d:
+                    hit += 1
+            s = 0.75 * (hit / len(grams))
+            if needle and len(needle) >= 4 and needle in d:
+                s += 0.25
+            scores[i] = s
+        return scores
+
     def search(self, query: str, topk: int = 5, sku_id: Optional[str] = None,
                period: Optional[str] = None, label: Optional[str] = None) -> List[dict]:
         if not self.n:
@@ -201,8 +349,24 @@ class HybridRetriever:
         if not mask.any():
             return []
 
-        sparse = self._bm25(query)
-        dense = self._dense(query)
+        grams = self._qgrams(query)
+        if self.mode == "scan":
+            # 小库直读：不建倒排、不碰稠密索引，全量精确算覆盖度
+            sparse = self._scan_all(query)
+            dense = np.zeros(self.n)
+        else:
+            terms = self._expand(label) if self.opt_expand else []
+            if terms:
+                base = set(_query_terms(query))
+                weights: Dict[str, float] = {}
+                for w in terms:
+                    for tok in _tokens(w):
+                        if tok not in base and len(tok) >= 2:
+                            weights[tok] = EXPAND_WEIGHT
+                sparse = self._bm25(query + " " + " ".join(terms), weights)
+            else:
+                sparse = self._bm25(query)
+            dense = self._dense(query)
         sparse = np.where(mask, sparse, -1e9)
         dense = np.where(mask, dense, -1e9)
 
@@ -220,9 +384,12 @@ class HybridRetriever:
         rd = ranks(dense)
         fused: Dict[int, float] = {}
         for idx, r in rs.items():
-            fused[idx] = fused.get(idx, 0.0) + 1.0 / (RRF_K + r + 1)
+            fused[idx] = fused.get(idx, 0.0) + self.opt_w_sparse / (RRF_K + r + 1)
         for idx, r in rd.items():
             fused[idx] = fused.get(idx, 0.0) + 1.0 / (RRF_K + r + 1)
+
+        if self.mode != "scan" and self.opt_rerank:
+            fused = self._rerank(fused, grams)
 
         top = sorted(fused.items(), key=lambda kv: kv[1], reverse=True)
         # 同一条评价可能出现在多个 SKU 上（同一句话被不同买家写出来），
@@ -266,9 +433,12 @@ class HybridRetriever:
             "dense_backend": self.dense_backend,
             "dense_ready": self.matrix is not None,
             "dense_ms": self.dense_ms,
-            "fusion": "RRF(k=60)",
+            "mode": self.mode,
+            "fusion": f"加权 RRF(k={RRF_K}, w_sparse={self.opt_w_sparse})",
             "sparse": "BM25(k1=1.2,b=0.35) on char 1/2/3-gram",
             "dense": "TF-IDF(char_wb 2-3gram) 余弦",
+            "expand": self.opt_expand,
+            "rerank": f"覆盖度重排(pool={RERANK_POOL}, mix={RERANK_MIX})" if self.opt_rerank else None,
         }
 
 
