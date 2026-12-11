@@ -118,7 +118,7 @@ def _single(retr, q, label, which, topk, expand=False):
         else:
             sc = retr._bm25(q)
     else:
-        retr.ensure_dense(timeout=90)
+        retr.enable_dense()
         sc = retr._dense(q)
     if label:
         sc = np.where((retr.df["归因"] == label).to_numpy(), sc, -1e9)
@@ -197,7 +197,7 @@ def main():
         t0 = time.perf_counter()
         retr = rag.build(df)
         build_ms = (time.perf_counter() - t0) * 1000
-        retr.ensure_dense(timeout=120)
+        retr.enable_dense()
         exact_qs, cat_qs = build_queries(retr.df, retr.df["归因"].to_numpy(), retr.n)
 
         tag = "全部" if not size else f"{size}"

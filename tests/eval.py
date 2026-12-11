@@ -216,7 +216,7 @@ def run(key: str = "apparel") -> dict:
 
     hr(f"【{prof.name}】6. 混合检索可复现性")
     r = ag.rag
-    r.ensure_dense()          # 稠密索引在后台线程建，检查前先等它建完
+    r.enable_dense()          # 对照实验才需要稠密路；生产默认只走 BM25
     print(f"  索引 {r.info()}")
     # 用数据里真实存在的一句评价当 query，避免「查不到所以两次都为空」的假一致
     probe = str(df[df["is_return"]]["review"].iloc[0])[:12]

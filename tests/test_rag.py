@@ -103,3 +103,43 @@ def test_qgrams_drop_stopwords():
     grams = rag.HybridRetriever._qgrams(None, "为什么掉毛")
     assert all(g not in ("为什", "什么") for g in grams)
     assert any("掉毛" in g for g in grams)
+
+
+def _small_df():
+    texts = [("B1", "按详情页尺码表买的，结果胸围还是小了一圈，穿不进", "SIZE"),
+             ("B2", "料子挺好，就是偏小一码，建议拍大一码", "SIZE"),
+             ("B3", "颜色跟图片差太多，实物是灰的", "COLOR"),
+             ("B4", "穿两次就开始掉毛，黑裤子全是毛", "SHED"),
+             ("B5", "物流太慢，一周才到", "LOGISTICS")]
+    rows = []
+    for i, (oid, text, label) in enumerate(texts * 12):
+        rows.append({"order_id": f"{oid}-{i}", "review": text, "is_return": True,
+                     "period": "P3", "sku_id": f"SKU{i % 3}", "product_name": "皮衣",
+                     "cat1": "服饰", "cat2": "皮衣", "归因": label,
+                     "归因名称": label, "归因子类": "", "置信度": 0.9,
+                     "coarse_reason": "", "amount": 100.0})
+    return pd.DataFrame(rows)
+
+
+def test_default_skips_dense_channel():
+    """稠密路在消融里没挣到工钱，默认不建：不建就省掉一次 sklearn 冷导入与一次矩阵乘。"""
+    industry.activate("apparel")
+    r = rag.HybridRetriever(_small_df())
+    assert r.opt_dense is False
+    assert r.matrix is None
+    assert r.info()["dense"] is None and r.info()["dense_backend"] == "off"
+    assert not r.ensure_dense()
+    hit = r.search("尺码 穿不进", topk=3, label="SIZE")     # 单路也必须能出结果
+    assert hit and all(h["label"] == "SIZE" for h in hit)
+
+
+def test_dense_can_be_switched_back_on():
+    """开关得是真的能开回来：开完融合分与 info 都要变，检索还得照常。"""
+    industry.activate("apparel")
+    r = rag.HybridRetriever(_small_df())
+    assert r.enable_dense() and r.matrix is not None
+    info = r.info()
+    assert info["dense"] and info["dense_ready"] and "加权 RRF" in info["fusion"]
+    hit = r.search("掉毛 黑裤子", topk=5, label="SHED")
+    assert hit and any("掉毛" in h["review"] for h in hit)
+    assert hit[0]["rank"].get("dense") is not None

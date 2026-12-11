@@ -1287,10 +1287,12 @@
     d.appendChild(el("h4", null, "<span>召回原文</span><span>" + list.length + " 条</span>"));
     list.forEach(function (e) {
       var it = el("div", "ev-item");
+      var ch = e.channels || {};
+      var src = "BM25 " + ch.bm25 + (ch.dense == null ? "" : " · 向量 " + ch.dense);
       it.appendChild(el("div", "tx", esc(e.review)));
       it.appendChild(el("div", "mt",
         esc(e.product) + " · " + esc(e.period) + " · " + esc(e.label_name) +
-        "／" + esc(e.subtype) + " · BM25 " + e.channels.bm25 + " · 向量 " + e.channels.dense));
+        "／" + esc(e.subtype) + " · " + src));
       d.appendChild(it);
     });
     box.appendChild(d);

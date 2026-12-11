@@ -68,6 +68,15 @@ def note(v: str) -> dict:
     return {"t": "note", "v": v}
 
 
+def _chan_text(hit: dict) -> str:
+    """证据的分数来源。稠密路关掉时只写 BM25——写「向量 0.000」会让人以为那条被算了零分。"""
+    ch = hit.get("channels") or {}
+    out = f"BM25 {ch.get('bm25', 0):.3f}"
+    if ch.get("dense") is not None:
+        out += f" · 向量 {ch['dense']:.3f}"
+    return out
+
+
 # --------------------------------------------------------------------- 意图词典
 INTENTS: List[Tuple[str, List[str], float]] = [
     ("capability", ["你能做什么", "你会什么", "有什么功能", "怎么用", "使用说明", "帮我做", "你是谁"], 3.0),
@@ -530,11 +539,10 @@ class StoreAgent:
 
         hits = self.rag.search(f"{name} {self._t('problem')}", topk=3, period=per, label=code) if self.rag else []
         if hits:
-            blocks.append(h("买家原话（混合检索召回）"))
+            blocks.append(h("买家原话（检索召回）"))
             for hh in hits[:3]:
                 blocks.append(quote(hh["review"], f"置信度 {hh['confidence']:.2f} · "
-                                                  f"BM25 {hh['channels']['bm25']:.3f} · "
-                                                  f"向量 {hh['channels']['dense']:.3f}"))
+                                                  + _chan_text(hh)))
 
         ad = advice_mod.for_reason(code, self.ab, subs[0] if subs else None)
         blocks.append(h("整改动作"))
@@ -715,9 +723,9 @@ class StoreAgent:
                 ))
         ev = self.rag.search(f"{sku['cat2']} {classifier.REASON_DEFS.get(top['code'], {}).get('name', '') if top else ''}",
                              topk=3, sku_id=sku["sku_id"], period=per)
-        blocks.append(h("买家原话（混合检索召回）"))
+        blocks.append(h("买家原话（检索召回）"))
         for e in ev:
-            blocks.append(quote(e["review"], f"{e['label_name']} · 置信度 {e['confidence']} · BM25 {e['channels']['bm25']} / 向量 {e['channels']['dense']}"))
+            blocks.append(quote(e["review"], f"{e['label_name']} · 置信度 {e['confidence']} · " + _chan_text(e)))
         ad = advice_mod.for_reason(top["code"], self.ab, subs[0] if subs else None) if top else None
         if ad:
             blocks.append(h("先改这一处"))
@@ -934,17 +942,22 @@ class StoreAgent:
         blocks = [h("检索证据")]
         # 口径不复述硬编码的文案：检索配置真改了，这里跟着改，不会图和说明对不上
         info = self.rag.info() if self.rag else {}
+        chan = "BM25" if not info.get("dense") else f"BM25 + {info['dense']}"
         blocks.append(note(
-            f"混合检索：BM25 + {info.get('dense', '字符向量')}，{info.get('fusion', 'RRF')}；"
+            f"检索：{chan}，{info.get('fusion', 'RRF')}；"
             f"按原因词表扩展查询、头部再按字串覆盖度重排。命中 {len(hits)} 条。"))
         if not hits:
             blocks.append(p("这个条件下没有召回结果，可以换个说法，或者放开周期限制。"))
         for e in hits:
             dup = f" · 同句式 {e['dup']} 条" if e.get("dup", 1) > 1 else ""
+            sp = e["rank"]["sparse"]
+            dn = e["rank"].get("dense")
+            where = f"BM25 #{'—' if sp is None else sp}"
+            if dn is not None:
+                where += f" / 向量 #{dn}"
             blocks.append(quote(e["review"],
                                 f"{e['product']} · {e['period']} · {e['label_name']}({e['subtype']}) · "
-                                f"BM25 #{e['rank']['sparse'] if e['rank']['sparse'] is not None else '—'} "
-                                f"/ 向量 #{e['rank']['dense'] if e['rank']['dense'] is not None else '—'}{dup}"))
+                                f"{where}{dup}"))
         tools = [{"name": "rag.search", "detail": f"query={query[:18]}", "rows": len(hits)}]
         return blocks, self._receipt("evidence", tools, f"{period or self.current} 期", evidence=hits)
 
@@ -1003,7 +1016,7 @@ class StoreAgent:
                 "解释主因为什么变了：从承运商、场次、类目结构里找证据，而不是套模板",
                 f"算利润修复：{self._t('problem_rate')}降 X 个点，各项成本各省多少，多久回本",
                 "给可执行的话术：直接能念的那一句，以及放在哪个位置",
-                "查原文证据：混合检索召回对应评价，附 BM25 与向量两路名次",
+                "查原文证据：检索召回对应评价，附召回通道的名次",
             ]),
             note("当前行业档案：「" + self.profile.name + "」，原因体系 "
                  f"{n} 类。你可以直接问：" + "、".join(

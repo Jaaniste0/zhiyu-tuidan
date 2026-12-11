@@ -1280,7 +1280,9 @@ class HealthResource(Resource):
             "loaded_at": STATE.loaded_at,
             "source": STATE.source,
             "load_ms": STATE.load_ms,
-            "dense_ready": STATE.retriever.matrix is not None if STATE.retriever else False,
+            # 稠密路默认关，这里问的是「现在到底开没开」，不是「矩阵建没建过」
+            "dense_ready": bool(STATE.retriever and STATE.retriever.info()["dense_ready"]),
+            "retrieval": STATE.retriever.info() if STATE.retriever else {},
             "storage": st,
             "llm": llm_client.stat(),
         })

@@ -68,10 +68,15 @@ def bench_app(quick: bool = False):
     print(f"  首次装载 + 稀疏索引        {ms(t_boot)}   "
           f"解析 {m.STATE.load_ms.get('parse')} ms / BM25 {m.STATE.load_ms.get('index')} ms")
     if not quick:
-        t = time.perf_counter()
-        m.STATE.retriever.ensure_dense()
-        print(f"  稠密索引（后台线程）      {ms(time.perf_counter() - t)}   "
-              f"实际 {m.STATE.retriever.dense_ms} ms（含 sklearn 冷导入）")
+        # 稠密路默认关（消融没让它挣到工钱）。这里只在真的开着时才计时，
+        # 否则「装上开店」那一行会替一个不存在的开销报数。
+        if m.STATE.retriever.opt_dense:
+            t = time.perf_counter()
+            m.STATE.retriever.enable_dense()
+            print(f"  稠密索引（后台线程）      {ms(time.perf_counter() - t)}   "
+                  f"实际 {m.STATE.retriever.dense_ms} ms（含 sklearn 冷导入）")
+        else:
+            print("  稠密索引                  默认关（单路 BM25；ZY_RAG_DENSE=1 才建）")
     print(f"  后台预热（出图中文字体）  {ms(t_warm)}   等它结束再计时，否则与请求抢 GIL")
     print()
 

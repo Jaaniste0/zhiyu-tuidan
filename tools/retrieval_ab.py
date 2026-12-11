@@ -121,7 +121,7 @@ def _bm25_cached(retr, q: str) -> np.ndarray:
 def main():
     ds = data_loader.build_dataset()
     retr = rag.build(ds["df"])
-    retr.ensure_dense(timeout=90)
+    retr.enable_dense()
     labels = retr.df["归因"].to_numpy()
     queries = build_queries()
     print(f"  语料 {retr.n} 条 · 词表 {len(retr._idf)} · 稠密索引 {retr.dense_ms} ms · "

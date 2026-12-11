@@ -84,6 +84,14 @@ RERANK_MIX = 0.35          # 最终分 = 0.65 × 融合分 + 0.35 × 覆盖度
 SCAN_MAX_DOCS = int(os.environ.get("ZY_RAG_SCAN_MAX", "600"))
 DEFAULT_MODE = os.environ.get("ZY_RAG_MODE", "hybrid")     # hybrid | scan（scan 仅用于对照实验）
 
+# ---- 稠密路 -----------------------------------------------------------------
+# 稠密那一路也是字符 n-gram（TF-IDF 余弦），和 BM25 同源，只是加权方式不同。
+# 它要不要留在热路径上，由 tools/retrieval_bench.py 的三档实测决定：
+# 关掉它质量在噪声内（R@5 ±1 条、MRR 略升），单次检索却快 2.9 倍，
+# 还省掉一次 sklearn 冷导入与后台建矩阵。默认关，代码与开关留着——
+# 换成语义向量那天，改的是 _build_dense 的实现，不是这里的分支。
+DENSE_CHANNEL = os.environ.get("ZY_RAG_DENSE", "0") != "0"
+
 # 只在「查询侧」过滤的疑问词与功能词。
 # 不过滤会把「为什么」里的「什么」当成稀有强信号——它在语料里只出现在几句
 # 「没什么问题」上，idf 极高，会把语义完全不相关的差评顶到第一位。
@@ -153,6 +161,7 @@ class HybridRetriever:
             self.mode = "scan" if self.n <= SCAN_MAX_DOCS else "hybrid"
         self.opt_expand = True
         self.opt_rerank = True
+        self.opt_dense = DENSE_CHANNEL
         # 两路融合时 BM25 的倍数。1.0 是等权；BM25 在字面命中上更准，
         # 加权能把它的话语权提上来，但太大会把稠密路架空（见 bench 的扫参表）。
         # 1.5 是 tools/retrieval_bench.py 在三档语料上选出来的：三档都不比等权差，
@@ -161,7 +170,9 @@ class HybridRetriever:
 
         # 稠密路要 sklearn，冷导入约 3.3 秒。BM25 已经可用，把稠密索引放后台线程建，
         # 服务先起来，等第一次真正用到稠密召回时再 join——用户从登录页走到提问
-        # 通常要几秒，这段时间足够建完。
+        # 通常要几秒，这段时间足够建完。稠密路关掉时这两件事都不做。
+        if not self.opt_dense:
+            return
         if lazy_dense:
             self._dense_thread = Thread(target=self._dense_task, name="dense-index", daemon=True)
             self._dense_thread.start()
@@ -176,9 +187,18 @@ class HybridRetriever:
             self.matrix = None
 
     def ensure_dense(self, timeout: Optional[float] = None) -> bool:
+        if not getattr(self, "opt_dense", True):
+            return False
         th = self._dense_thread
         if th is not None and th.is_alive():
             th.join(timeout)
+        return self.matrix is not None
+
+    def enable_dense(self) -> bool:
+        """打开稠密路并同步建索引。只给对照实验用——生产默认不开这条路。"""
+        self.opt_dense = True
+        if self.matrix is None:
+            self._dense_task()
         return self.matrix is not None
 
     # ------------------------------------------------------------------ 稠密
@@ -366,7 +386,7 @@ class HybridRetriever:
                 sparse = self._bm25(query + " " + " ".join(terms), weights)
             else:
                 sparse = self._bm25(query)
-            dense = self._dense(query)
+            dense = self._dense(query) if self.opt_dense else np.zeros(self.n)
         sparse = np.where(mask, sparse, -1e9)
         dense = np.where(mask, dense, -1e9)
 
@@ -385,8 +405,9 @@ class HybridRetriever:
         fused: Dict[int, float] = {}
         for idx, r in rs.items():
             fused[idx] = fused.get(idx, 0.0) + self.opt_w_sparse / (RRF_K + r + 1)
-        for idx, r in rd.items():
-            fused[idx] = fused.get(idx, 0.0) + 1.0 / (RRF_K + r + 1)
+        if self.opt_dense:
+            for idx, r in rd.items():
+                fused[idx] = fused.get(idx, 0.0) + 1.0 / (RRF_K + r + 1)
 
         if self.mode != "scan" and self.opt_rerank:
             fused = self._rerank(fused, grams)
@@ -416,27 +437,33 @@ class HybridRetriever:
                 "confidence": row["置信度"],
                 "coarse": row["coarse_reason"],
                 "score": round(float(score), 5),
-                "channels": {
-                    "bm25": round(float(sparse[idx]), 3),
-                    "dense": round(float(dense[idx]), 3),
-                },
+                "channels": self._channels(idx, sparse, dense),
                 "rank": {"sparse": rs.get(int(idx)), "dense": rd.get(int(idx))},
                 "dup": 1,
             })
         return out
 
+    def _channels(self, idx: int, sparse, dense) -> Dict[str, float]:
+        """两路各自打的分。稠密路关掉时干脆不给这个键——给个 0.0 会被读成「算了但是零分」。"""
+        out = {"bm25": round(float(sparse[idx]), 3)}
+        if getattr(self, "opt_dense", True):
+            out["dense"] = round(float(dense[idx]), 3)
+        return out
+
     def info(self) -> dict:
+        dense_on = getattr(self, "opt_dense", True)
         return {
             "docs": self.n,
             "vocab": len(self._idf),
             "avg_len": round(self.avgdl, 1),
-            "dense_backend": self.dense_backend,
-            "dense_ready": self.matrix is not None,
+            "dense_backend": self.dense_backend if dense_on else "off",
+            "dense_ready": bool(dense_on and self.matrix is not None),
             "dense_ms": self.dense_ms,
             "mode": self.mode,
-            "fusion": f"加权 RRF(k={RRF_K}, w_sparse={self.opt_w_sparse})",
+            "fusion": (f"加权 RRF(k={RRF_K}, w_sparse={self.opt_w_sparse})"
+                       if dense_on else f"名次倒数和加权(k={RRF_K}, w={self.opt_w_sparse})"),
             "sparse": "BM25(k1=1.2,b=0.35) on char 1/2/3-gram",
-            "dense": "TF-IDF(char_wb 2-3gram) 余弦",
+            "dense": "TF-IDF(char_wb 2-3gram) 余弦" if dense_on else None,
             "expand": self.opt_expand,
             "rerank": f"覆盖度重排(pool={RERANK_POOL}, mix={RERANK_MIX})" if self.opt_rerank else None,
         }
