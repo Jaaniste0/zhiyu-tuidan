@@ -84,15 +84,21 @@ def _copy_sqlite(src: str, dst: str) -> None:
     """
     s = sqlite3.connect(src, timeout=10.0)
     d = sqlite3.connect(dst)
+    # 先看原库有多少空闲页：库里删过数据（退回演示集、整份换小表）时会留成片的空页，
+    # 拷出来的文件按页数走，实测 2 行的库拷出 3.8 MB，看着像备份坏了。
+    # 但 VACUUM 要重写整份副本（7,380 行 93 ms，拷贝本身才 49 ms），
+    # 所以只在空闲页够多（>256 页 ≈ 1 MB）时才压——没有空页的库压了也白压。
+    try:
+        free = int(s.execute("PRAGMA freelist_count").fetchone()[0] or 0)
+    except sqlite3.Error:
+        free = 0
     try:
         s.backup(d)
-        # 拷完压一遍。备份是「整库快照」，库里删过数据的话文件里会留着成片的
-        # 空闲页——实测 2 行的库拷出来 3.8 MB，看着像备份坏了。
-        # VACUUM 只压缩副本，不动原库；它失败也不影响这份备份可用，所以吞掉异常。
-        try:
-            d.execute("VACUUM")
-        except sqlite3.Error:
-            pass
+        if free > 256:
+            try:
+                d.execute("VACUUM")
+            except sqlite3.Error:
+                pass   # 压不动不影响这份备份可用
     finally:
         d.close()
         s.close()
