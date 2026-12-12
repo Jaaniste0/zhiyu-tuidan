@@ -199,6 +199,7 @@ HTTPS 用阿里云控制台的免费证书（下载 nginx 格式，填 `ssl_cert
 | `reviews_demo_food.csv` / `_ground_truth_food.csv` | 茶饮演示集与标注真值（切行业时会用到） | 不用（在 git 里） |
 | `model.npz` / `model.json` | 训练好的归因模型，随代码走 | 不用（`tools/train_model.py` 可重建） |
 | `accounts.json` | 账号初始模板 | 不用 |
+| `backup/` | **每次「覆盖导入」前的自动快照**（`core/backup.py`，保留最近 20 份） | 不用单独备，它本身就是备份 |
 
 代码与数据的分界很明确：**`data/` 里以 `.db` 结尾的两个文件是状态，其余是资产**。所以升级代码时 `git pull` 不会碰到数据，备份也只需要盯这两个文件。
 
@@ -229,6 +230,10 @@ sudo -u zyt crontab -e
 ```
 
 `.backup` 是原子操作，不需要停服务。
+
+**应用自己也会备份，而且只管两个动作。** 上传接口的「覆盖导入」与「退回演示集」在写库/清库前会把整个 `data/dataset.db` 拷到 `data/backup/dataset-<时间戳>-<旧行数>.db`（`core/backup.py`，走 `sqlite3.Connection.backup`，WAL 下也是一致快照），只保留最近 20 份。它防的不是磁盘坏，而是**误操作**：一个只有表头的 CSV 顶掉整份数据，是上传路径上唯一不可逆的一步。定时脚本防的是机器事故，这两层不重复。
+
+因此 `data/backup/` 不需要进定时备份；真要保留历史，把整个 `data/` 一起 rsync 走更简单。恢复某一份时先停服务，把快照拷回 `data/dataset.db`，再删掉同目录的 `dataset.db-wal` / `-shm`（否则 WAL 里残留的页会和旧库对不上）。
 
 ### 3.3 恢复
 

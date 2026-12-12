@@ -51,6 +51,7 @@ def _preload_dense_deps():
 threading.Thread(target=_preload_dense_deps, name="preload-sklearn", daemon=True).start()
 
 from core import agent as agent_mod  # noqa: E402  (顺序有意为之：先起预载线程)
+from core import backup as backup_mod
 from core import charts, classifier, data_loader, industry, learned, llm_client, metrics, rag, report, staff
 from core.industry import detect as industry_detect, knowledge as industry_knowledge
 from core import store as store_mod
@@ -387,6 +388,26 @@ class State:
         df, rep = ds["df"], dict(ds["report"])
         sig = learned.signature()
         ikey = (ds.get("industry") or {}).get("key") or industry.active().key
+        # 备份必须发生在覆盖之前，而且只对 replace 做：append 是往上加行，丢了还能重导，
+        # replace 是整份顶掉，旧数据一行都不剩。
+        old_rows = 0
+        try:
+            old_rows = int(store.count())
+        except Exception as e:  # noqa: BLE001
+            log.warning("读取旧数据行数失败：%s: %s", e.__class__.__name__, e)
+        if mode == "replace" and old_rows > 0:
+            bak = backup_mod.snapshot(store, old_rows)
+            rep["replaced_rows"] = old_rows
+            rep["backup"] = bak
+            # 这句话要能单独念出来：换了多少条、旧的还在不在、在哪。
+            # 只说「已装载 N 条」等于让商家自己猜旧数据去哪了。
+            if bak.get("ok"):
+                rel = _short_path(bak["path"])
+                rep["message"] = (f"替换了 {len(df)} 条（原 {old_rows} 条已备份到 {rel}）")
+            else:
+                rep["message"] = (f"替换了 {len(df)} 条（原 {old_rows} 条备份失败："
+                                  f"{bak.get('note', '原因未知')}）")
+            log.info("上传前备份 rows=%d ok=%s path=%s", old_rows, bak.get("ok"), bak.get("path"))
         try:
             if mode == "append" and store.count() > 0:
                 added = store.append(df, {"report": rep, "model_sig": sig,
@@ -853,6 +874,15 @@ class DetailResource(Resource):
 
 
 # --------------------------------------------------------------------- 数据集
+def _short_path(path: str) -> str:
+    """给人看的路径：相对项目根更短，但备份目录可能在另一个盘（测试就在临时盘上），
+    relpath 会抛 ValueError，那就退回绝对路径——这行字不值得让上传失败。"""
+    try:
+        return os.path.relpath(path, BASE).replace("\\", "/")
+    except ValueError:
+        return path.replace("\\", "/")
+
+
 def _upload_reason(e: Exception) -> str:
     """
     把解析异常翻译成商家能照着改的一句话。
@@ -916,14 +946,28 @@ class ResetResource(Resource):
         # 「退回演示集」要真的退回去：连库一起清，否则重启又回到那份上传的数据，
         # 界面上写着「演示集」、实际跑的是商家数据，这种事没法解释。
         cleared = 0
+        bak = None
         try:
             store = store_mod.get_store()
             cleared = store.count()
+            # 「退回演示集」清的就是商家上传的那份数据，和覆盖导入是同一类不可逆动作，
+            # 所以同样先备份。区别只在备份文件名带 reset，方便事后分辨是谁触发的。
+            if cleared:
+                bak = backup_mod.snapshot(store, cleared, tag="reset")
             store.clear()
         except Exception as e:  # noqa: BLE001
             log.warning("清空存储失败：%s: %s", e.__class__.__name__, e)
         rep = STATE.load()
         rep["cleared_rows"] = cleared
+        if cleared:
+            rep["backup"] = bak
+            if bak and bak.get("ok"):
+                rel = _short_path(bak["path"])
+                rep["message"] = f"已退回演示集（清掉的 {cleared} 条已备份到 {rel}）"
+            else:
+                rep["message"] = (f"已退回演示集（清掉的 {cleared} 条备份失败："
+                                  f"{(bak or {}).get('note', '原因未知')}）")
+            log.info("退回演示集前备份 rows=%d ok=%s", cleared, bool(bak and bak.get("ok")))
         return ok({"report": rep, "state": _state_payload()})
 
 

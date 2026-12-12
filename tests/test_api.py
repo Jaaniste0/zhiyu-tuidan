@@ -13,6 +13,8 @@ from __future__ import annotations
 
 import io
 import json
+import os
+import sqlite3
 
 import pytest
 
@@ -265,6 +267,56 @@ def test_upload_accepts_csv(owner, _demo_dataset_restored):
     assert data["report"]["returns"] == 2
     # 上传后主动开口，不等提问
     assert data["brief"]
+
+
+def test_upload_backs_up_before_replace(owner, _demo_dataset_restored):
+    """整份替换前必须把旧数据备份走，并在响应里说清「替换了几条、旧的在哪」。
+
+    守的是一次真实事故：一个只有表头的 1 行 CSV 顶掉整份 7,380 行演示集，
+    中间没有任何一步能停下来说「等等，那份还没导出」。只回「已装载 3 条」
+    等于让商家自己猜旧数据去哪了——所以这句话现在由服务端给，不靠前端拼。
+    """
+    assert _upload(owner, "shop.csv", DEMO_CSV.encode("utf-8")).status_code == 200
+    data = _upload(owner, "shop2.csv", DEMO_CSV.encode("utf-8")).get_json()["data"]
+    rep = data["report"]
+
+    # 换掉的是 3 条，不是 6 条：只数被覆盖的那份
+    assert rep["replaced_rows"] == 3
+    assert rep["message"].startswith("替换了 3 条"), rep["message"]
+    assert "备份" in rep["message"]
+
+    bak = rep["backup"]
+    assert bak["ok"], bak
+    assert os.path.exists(bak["path"]), "响应说备份了，文件却不在"
+    assert bak["rows"] == 3, "备份的应该是旧数据（3 条），不是新数据"
+    assert bak["bytes"] > 0
+
+    # 备份必须真能打开。只看「文件存在」不够——空壳文件也存在。
+    conn = sqlite3.connect(bak["path"])
+    try:
+        assert conn.execute("SELECT COUNT(*) FROM reviews").fetchone()[0] == 3
+    finally:
+        conn.close()
+
+
+def test_append_does_not_back_up(owner, _demo_dataset_restored):
+    """追加不覆盖旧数据，不需要备份——否则每导一次就多一份几十 MB 的快照。"""
+    assert _upload(owner, "shop.csv", DEMO_CSV.encode("utf-8")).status_code == 200
+    rep = _upload(owner, "more.csv", DEMO_CSV.encode("utf-8"),
+                  mode="append").get_json()["data"]["report"]
+    assert rep["mode"] == "append"
+    assert "backup" not in rep
+    assert rep["added"] == 0 and rep["skipped"] == 3   # 同一批重传，按订单号全跳过
+
+
+def test_reset_backs_up_uploaded_data(owner, _demo_dataset_restored):
+    """「退回演示集」清的是商家上传的那份数据，和覆盖导入同样不可逆，同样先备份。"""
+    assert _upload(owner, "shop.csv", DEMO_CSV.encode("utf-8")).status_code == 200
+    rep = owner.post("/api/dataset/reset").get_json()["data"]["report"]
+    assert rep["cleared_rows"] == 3
+    assert rep["message"].startswith("已退回演示集"), rep["message"]
+    # 备份文件名带 reset：事后能分辨这次是「覆盖」还是「退回演示集」触发的
+    assert "reset" in os.path.basename(rep["backup"]["path"])
 
 
 def test_fingerprint_is_stable(owner, _demo_dataset_restored):

@@ -28,6 +28,9 @@ os.environ.setdefault("ZY_LOG_LEVEL", "WARNING")
 _DB_TMP = tempfile.mkdtemp(prefix="zyt-store-")
 os.environ["ZY_DB_PATH"] = os.path.join(_DB_TMP, "dataset.db")
 os.environ.setdefault("ZY_STORAGE", "sqlite")
+# 上传前备份也要隔离：上传用例会反复替换数据集，不隔离的话每跑一次 pytest
+# 就在真实的 data/backup/ 里多几份快照，还会把开发者自己备份的挤掉（prune 只留 20 份）。
+os.environ["ZY_BACKUP_DIR"] = os.path.join(_DB_TMP, "backup")
 
 import pytest  # noqa: E402
 

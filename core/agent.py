@@ -69,6 +69,31 @@ def note(v: str) -> dict:
     return {"t": "note", "v": v}
 
 
+def _attr_rows(rows: List[dict], top: int = 5):
+    """归因表的前 top 行 + 一行「其他」。
+
+    只给前 5 不交代其余，读者会默认「就这 5 类」——实测服装 Top5 合计 95.8%，
+    剩下 4.2% 一个字没说，这张表把账做不平。补一行「其他（N 类）」，
+    份额按「其余各类单数 ÷ 有归因的退货总数」现算，而不是拿 100 减前五行之和
+    （减出来的值会跟着四舍五入飘）。
+    其他行刻意不给 items：它是若干类的合计，点开没有对应的详情页，
+    给了会让整张表的每一行都看起来能点。
+    """
+    head, rest = rows[:top], rows[top:]
+    # 只剩一类时不写「其他（1 类）」——那一类有自己的名字，名字比「其他」有用，
+    # 而且写成其他行就没法点开了。
+    if len(rest) == 1:
+        head, rest = rows, []
+    body = [[r["name"], str(r["count"]), PCT(r["share"]), MONEY(r["loss"])] for r in head]
+    items = [{"kind": "reason", "code": r["code"]} for r in head]
+    if rest:
+        total = sum(r["count"] for r in rows) or 1
+        cnt = sum(r["count"] for r in rest)
+        body.append([f"其他（{len(rest)} 类）", str(cnt),
+                     PCT(cnt / total * 100), MONEY(sum(r["loss"] for r in rest))])
+    return body, items
+
+
 def _chan_text(hit: dict) -> str:
     """证据的分数来源。稠密路关掉时只写 BM25——写「向量 0.000」会让人以为那条被算了零分。"""
     ch = hit.get("channels") or {}
@@ -871,6 +896,29 @@ class StoreAgent:
                 "meta": {"kind": "subtype", "code": code, "subtype": subtype, "period": per}}
 
     # ------------------------------------------------------------------ 各意图
+    def _conf_note(self, scope: pd.DataFrame, what: str = "") -> dict:
+        """样本量 + 置信度。归因回答的最后一行，也是被问得最多的一行。
+
+        一个占比如果没有样本量，读者无法判断它有多硬：43.5% 由 749 单算出来、
+        和由 12 单算出来，是完全不同的两件事。置信度同理——它是规则命中强度
+        归一化后的值（上限 0.95，见 classifier），不是概率，但它能回答
+        「这条结论里有多少单是勉强归进去的」。
+        低于 0.5 的那批单独点名：那正是需要人工抽检的样本。
+        """
+        if "is_return" in scope.columns:
+            scope = scope[scope["is_return"]]
+        n = int(len(scope))
+        head = f"{what} · 样本量 {n} 单" if what else f"样本量 {n} 单"
+        if not n:
+            return note(f"{head}，这一档没有可归因的记录。")
+        if "置信度" not in scope.columns:
+            return note(f"{head} · 这份数据没有置信度列，不做可信度判断。")
+        conf = pd.to_numeric(scope["置信度"], errors="coerce").fillna(0.0)
+        low = int((conf < 0.5).sum())
+        tail = (f" · 低于 0.5 的 {low} 条（{low / n * 100:.1f}%），"
+                f"属勉强归入，建议抽检原话" if low else " · 无低置信样本")
+        return note(f"{head} · 平均置信度 {conf.mean():.2f}{tail}")
+
     def _ans_overview(self, q, sku, reason, period):
         per = period or self.current
         k = metrics.kpi(self.df, per, compare_to=self.baseline if per != self.baseline else None)
@@ -891,14 +939,15 @@ class StoreAgent:
         ]
         if attr:
             blocks.append(h(f"{self._t('reason')}归因"))
-            rows5 = attr[:5]
+            body, items = _attr_rows(attr, 5)
             blocks.append(table(
                 ["原因", self._t("problem_orders"), f"占{self._t('problem')}比", "损耗"],
-                [[r["name"], str(r["count"]), PCT(r["share"]), MONEY(r["loss"])] for r in rows5],
-                items=[{"kind": "reason", "code": r["code"]} for r in rows5],
-            ))
+                body, items=items))
             blocks.append(p(f"最大头是「{top['name']}」，占 {PCT(top['share'])}，"
                             f"贡献损耗 {MONEY(top['loss'])}。"))
+            # 比例后面必须跟样本量：43.5% 这个数，是 749 单算出来的还是 12 单算出来的，
+            # 决定它能不能拿来下动作。
+            blocks.append(self._conf_note(self.df[self.df["period"] == per], "本期"))
         tools = [{"name": "metrics.kpi", "detail": f"period={per}", "rows": k["orders"]},
                  {"name": "metrics.attribution", "detail": f"groupby=归因, period={per}", "rows": k["returns"]}]
         return blocks, self._receipt("overview", tools, f"{pcn(per)}全部订单 {k['orders']} 单",
@@ -939,15 +988,14 @@ class StoreAgent:
         ]
         if attr:
             blocks.append(h(f"它的{self._t('reason')}构成"))
-            rows5 = attr[:5]
+            body, items = _attr_rows(attr, 5)
             blocks.append(table(
                 ["原因", self._t("problem_orders"), f"占该{self._t('item')}比", "损耗"],
-                [[r["name"], str(r["count"]), PCT(r["share"]), MONEY(r["loss"])] for r in rows5],
-                items=[{"kind": "reason", "code": r["code"]} for r in rows5],
-            ))
+                body, items=items))
             blocks.append(p(f"最大头是「{top['name']}」，占它{self._t('problem')}的 "
                             f"{PCT(top['share'])}。要问原因怎么来的，接着问"
                             f"「为什么{sku['cat2']}{self._t('problem')}高」。"))
+            blocks.append(self._conf_note(sub, f"「{sku['name']}」"))
         if _wants((q or "").lower(), PRECISION_KW):
             blocks.append(note(f"精确值：{k['returns']} ÷ {k['orders']} = "
                                f"{k['returns'] / k['orders'] * 100:.4f}%；"
@@ -1356,6 +1404,9 @@ class StoreAgent:
             blocks.append(kv([(f"{r['name']}", f"{r['count']} 单 · {PCT(r['share'])}") for r in attr[:4]]))
             blocks.append(p(f"主因是「{top['name']}」，占它{self._t('problem')}"
                             f"的 {PCT(top['share'])}。"))
+            # 归因结论的可信度要跟着结论一起给。只报占比不报样本量与置信度，
+            # 等于让商家拿一个不知道多硬的比例去做整改动作。
+            blocks.append(self._conf_note(g, f"「{sku['name']}」{pcn(per)}"))
         if subs:
             focus = [s for s in subs if top and s["label"] == top["code"]][:3]
             if focus:
@@ -1409,8 +1460,12 @@ class StoreAgent:
                 (f"占{self._t('problem')}比", PCT(row["share"]), "violet"),
                 (self._t("problem_orders"), f"{row['count']} 单", "slate"),
                 ("损耗", MONEY(row["loss"]), "rose"),
+                ("平均置信度", f"{row['avg_conf']:.2f}", "teal"),
                 ("较基期", f"{delta['delta_pt']:+.1f} pt" if delta else "—", "amber"),
             ]))
+            blocks.append(self._conf_note(
+                self.df[(self.df["period"] == per) & (self.df["归因"] == reason)],
+                f"这一类{pcn(per)}"))
         if subs:
             blocks.append(h("子维度分布"))
             blocks.append(table(["子维度", "单数", "占该原因比"],
@@ -1452,13 +1507,19 @@ class StoreAgent:
             blocks.append(p(f"主因已经从「{cmp_['top_from']['name']}」转向「{cmp_['top_to']['name']}」。"))
         else:
             blocks.append(p(f"两期主因同为「{cmp_['top_to']['name']}」，但内部结构有变化。"))
-        rows6 = cmp_["rows"][:6]
-        blocks.append(table(
-            ["原因", pcn(a), pcn(b), "变化"],
-            [[r["name"], PCT(r["a_share"]), PCT(r["b_share"]), f"{r['delta_pt']:+.1f} pt"]
-             for r in rows6],
-            items=[{"kind": "reason", "code": r["code"]} for r in rows6],
-        ))
+        head6, rest6 = cmp_["rows"][:6], cmp_["rows"][6:]
+        body6 = [[r["name"], PCT(r["a_share"]), PCT(r["b_share"]), f"{r['delta_pt']:+.1f} pt"]
+                 for r in head6]
+        items6 = [{"kind": "reason", "code": r["code"]} for r in head6]
+        if rest6:
+            # 同样把账做平：9 类原因只列 6 类时，读者会以为另外 3 类没变化。
+            # 其他行的「变化」是两期份额之差，不是各类 delta 相加——
+            # 相加会把「一类涨 3 pt、另一类跌 3 pt」错算成 0。
+            sa = sum(r["a_share"] for r in rest6)
+            sb = sum(r["b_share"] for r in rest6)
+            body6.append([f"其他（{len(rest6)} 类）", PCT(sa), PCT(sb),
+                          f"{sb - sa:+.1f} pt"])
+        blocks.append(table(["原因", pcn(a), pcn(b), "变化"], body6, items6))
         blocks.append(h("为什么变了（从数据里找的结构性变化）"))
         shifts = [
             f"{self._t('carrier')}：{pcn(a)}主力 {va.index[0] if len(va) else '—'} → "

@@ -861,6 +861,11 @@
             rowEl.dataset.i = ri;
             rowEl.appendChild(el("span", "tbl-more", "›"));
             rowEl.addEventListener("click", function () { openDetail(items[ri], rowEl); });
+          } else {
+            // 没有 items 的行（例如归因表末尾的「其他（N 类）」合计行）不可点。
+            // 不给它指针与悬停高亮，否则整张表看起来每一行都能点开，
+            // 点上去没反应比不给箭头更让人困惑。
+            rowEl.className += " static";
           }
           d.appendChild(rowEl);
         });
@@ -1534,11 +1539,14 @@
       .then(function (j) {
         if (!j.ok) return toast(j.error || "上传失败", true);
         var rep = j.data.report || {};
+        // 服务端的 message 是唯一口径：「替换了 X 条（原 Y 条已备份到 …）」。
+        // 以前前端自己拼「已装载 N 条」，商家看不出旧数据是被换掉了还是追加了，
+        // 也看不出换之前那份还在不在。
         if (rep.mode === "append") {
-          toast("新增 " + (rep.added || 0) + " 条 · 跳过重复 " + (rep.skipped || 0) +
-            " 条 · 现共 " + (rep.rows || 0) + " 条");
+          toast(rep.message || ("新增 " + (rep.added || 0) + " 条 · 跳过重复 " +
+            (rep.skipped || 0) + " 条 · 现共 " + (rep.rows || 0) + " 条"));
         } else {
-          toast("已装载 " + (rep.rows || 0) + " 条记录");
+          toast(rep.message || ("替换了 " + (rep.rows || 0) + " 条"));
         }
         S.state = j.data.state;
         S.period = S.state.current;

@@ -38,3 +38,7 @@ data/staff.db-shm
 data/dataset.db
 data/dataset.db-wal
 data/dataset.db-shm
+
+# 上传前的自动备份（core/backup.py）：是这台机器上曾经有过的数据，不是代码。
+# 只留最近 20 份，清理由 prune() 负责，不进版本库。
+data/backup/

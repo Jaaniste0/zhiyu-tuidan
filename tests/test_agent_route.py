@@ -223,3 +223,30 @@ def test_padding_does_not_change_intent(client, login, q, want):
             v = f"{pre}{q}{suf}"
             got = _ask(client, login, v)["intent"]
             assert got == want, f"「{v}」比原句多三个字，意图从 {want} 变成了 {got}"
+
+# ---------------------------------------------------------------- 表格要把账做平
+@pytest.mark.parametrize("q", ["整体情况", "主因是怎么变的"])
+def test_attribution_tables_account_for_the_rest(client, login, q):
+    """只列前 N 类就得给「其他」一行，否则这张表是假的。
+
+    服装 Top5 合计 95.8%：剩下 4.2% 一个字不交代，读者只会以为「就这五类」。
+    对比表同理，9 类原因列 6 类，另外 3 类会被读成「没变化」。
+    """
+    blocks = _ask(client, login, q)["blocks"]
+    tbl = next(b for b in blocks if b["t"] == "table")
+    names = [r[0] for r in tbl["v"]["rows"]]
+    assert any(n.startswith("其他") for n in names), names
+    # 其他行不可点：它是若干类的合计，点开没有对应的详情页
+    assert len(tbl["v"].get("items") or []) == len(tbl["v"]["rows"]) - 1
+
+
+def test_attribution_carries_sample_and_confidence(client, login):
+    """归因结论后面必须跟样本量与置信度。
+
+    43.5% 是 749 单算出来的、还是 12 单算出来的，决定这个数能不能拿来下动作。
+    只在概览上加是不够的：商家真正会追问的是「皮衣为什么高」「色差为什么多」，
+    那两条回答里也得有。
+    """
+    for q in ("整体情况", "为什么皮衣退货高", "色差是怎么回事", "羽绒服退货率多少"):
+        notes = [b["v"] for b in _ask(client, login, q)["blocks"] if b["t"] == "note"]
+        assert any("样本量" in x and "置信度" in x for x in notes), (q, notes)

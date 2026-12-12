@@ -1063,6 +1063,18 @@ html:not(.js) .pitch-more { opacity: 1; transform: none; }
 
 .tbl-clickable:hover::before { opacity: 1; }
 
+/* 合计行（「其他（N 类）」）不可点：不给指针、不放大、不给玻璃底 */
+.tbl-clickable .tbl-r.static { cursor: default; }
+
+.tbl-clickable .tbl-r.static:hover {
+  z-index: auto;
+  background: transparent;
+  -webkit-backdrop-filter: none;
+  backdrop-filter: none;
+  transform: none;
+  box-shadow: none;
+}
+
 .tbl-clickable .tbl-r:hover {
   z-index: 2;
   background: rgba(255, 255, 255, .88);
