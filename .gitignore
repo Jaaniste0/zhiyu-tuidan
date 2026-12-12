@@ -19,6 +19,8 @@ out/*.png
 out/*.csv
 out/*.log
 out/*.py
+# 体检脚本自己拉起来的内存库（out/_audit_mem.db 之类），跑一次就生成一份
+out/*.db
 !docs/screenshots/*.png
 
 # 行业知识补全的缓存：按输入指纹存，机器上重建即可，不进仓库

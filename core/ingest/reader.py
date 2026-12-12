@@ -51,18 +51,32 @@ def read_table(raw, filename: str = "") -> pd.DataFrame:
     if not isinstance(data, (bytes, bytearray)):
         raise ValueError("无法读取文件内容：既不是二进制也不是文本")
 
+    # 扩展名是 `.tsv` 就先试制表符：商家按扩展名另存出来的文件，分隔符不该靠猜。
+    order = list(SEPARATORS)
+    if name.endswith((".tsv", ".tab")) and "\t" in order:
+        order.remove("\t")
+        order.insert(0, "\t")
+
+    # 只有一列的解析结果先存着但不立刻返回。以前这里是「sep 是逗号就直接收」，
+    # 于是一份 tab 分隔的表被逗号切成一列、又被当成合法结果返回——
+    # 报错是「缺少必需列: is_return（文件里可用的列：订单编号\t下单时间\t…）」，
+    # 列名之间全是制表符，一眼就知道切错了，可当时已经没机会再试。
+    # 现在改成：先找能切出多列的组合，全都切不出来才认「这文件本来就是单列」。
+    single: Optional[pd.DataFrame] = None
     for enc in ENCODINGS:
-        for sep in SEPARATORS:
+        for sep in order:
             try:
                 df = pd.read_csv(io.BytesIO(data), encoding=enc, sep=sep, dtype=str,
                                  engine="python", on_bad_lines="skip")
-                # 只有一列、而分隔符不是逗号 → 分隔符猜错了，继续试；
-                # 如果连逗号都只切出一列，那这份文件本身可能就是单列（或者不是表格）
-                if df.shape[1] <= 1 and sep != ",":
-                    continue
-                if df.shape[1] == 0:
-                    continue
-                return df
             except Exception as e:  # noqa: BLE001
                 last = e
-    raise ValueError(f"无法解析文件（已试 {len(ENCODINGS)} 种编码 × {len(SEPARATORS)} 种分隔符）：{last}")
+                continue
+            if df.shape[1] == 0:
+                continue
+            if df.shape[1] > 1:
+                return df
+            if single is None:
+                single = df
+    if single is not None:
+        return single
+    raise ValueError(f"无法解析文件（已试 {len(ENCODINGS)} 种编码 × {len(order)} 种分隔符）：{last}")

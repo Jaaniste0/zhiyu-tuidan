@@ -129,6 +129,23 @@ def clean(df0: pd.DataFrame) -> Tuple[pd.DataFrame, Dict, int]:
             raise ValueError(
                 f"缺少必需列：{req}（文件里可用的列：{'、'.join(map(str, df0.columns))}）")
 
+    # 整行全空的记录直接丢掉。Excel 另存出来的 CSV 末尾常留一行「,,,,,,」，
+    # pandas 会把它读成一条真实记录：评价为空、退货标识认不出来。后果有两个——
+    # 一是「1 行退货标识无法识别」这种提示凭空出现，商家以为自己表坏了；
+    # 二是这一行会作为一条「正常单」进退货率的分母，把率算低。
+    #
+    # 判据要先把空值归一：read_table 用 dtype=str 读进来，空格子是 NaN 而不是 ""，
+    # 而 pandas 的 string dtype 会把它保留成 <NA>——直接拿 str 比 "" 一个都匹配不上
+    # （这条写错过一次：`astype(str)` 之后取到的仍是 <NA>，过滤静默失效）。
+    _s = df.astype("string").fillna("")
+    _norm = _s.apply(lambda c: c.str.strip().str.lower())
+    _blank_cell = _s.eq("") | _norm.isin(["nan", "none", "nat", "null"])
+    blank = _blank_cell.all(axis=1)
+    n_blank = int(blank.sum())
+    if n_blank:
+        df = df[~blank].reset_index(drop=True)
+        notes.append(f"发现 {n_blank} 行整行为空，已跳过")
+
     flag = df["is_return"].map(to_bool)
     unknown = int(flag.isna().sum())
     if unknown:

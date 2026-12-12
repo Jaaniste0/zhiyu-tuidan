@@ -217,6 +217,33 @@ def test_stream_done_is_not_blocked_by_polish(client, login, monkeypatch):
     assert raw.rstrip().endswith("data: [DONE]")
 
 
+def test_sse_survives_a_crash_inside_the_agent(client, login, monkeypatch):
+    """算到一半抛异常，也必须把流收完整：先给一条 error，再 done，最后 [DONE]。
+
+    流已经开了头（HTTP 200 早就发出去了），这里再抛出去，前端看到的是连接被掐断，
+    既没有错误提示也没有「结束」，输入框永远停在「正在算」。
+    对接方拿到的会是半截 SSE，比明确报错更难处理。
+    """
+    import app as app_mod
+
+    login()
+
+    def boom(*a, **kw):
+        raise RuntimeError("模拟内部崩溃")
+
+    monkeypatch.setattr(app_mod.STATE.agent, "ask", boom)
+    r = client.post("/api/chat", json={"q": "整体情况", "stream": True})
+    assert r.status_code == 200
+    raw = r.get_data(as_text=True)
+    seq = [json.loads(ln[6:])["type"] for ln in raw.splitlines() if ln.startswith("data: {")]
+    assert seq[0] == "start"
+    assert "error" in seq and "done" in seq, seq
+    assert seq.index("error") < seq.index("done"), seq
+    assert raw.rstrip().endswith("data: [DONE]")
+    # 异常原文只进日志，不进响应
+    assert "模拟内部崩溃" not in raw
+
+
 # --------------------------------------------------------------------- 上传
 def _upload(client, filename: str, content: bytes, mode: str = ""):
     form = {"file": (io.BytesIO(content), filename)}
@@ -257,6 +284,50 @@ def test_upload_rejects_fake_xlsx(owner):
 
 def test_upload_rejects_empty(owner):
     assert _upload(owner, "empty.csv", b"   \n").status_code == 400
+
+
+def test_upload_parses_tab_separated(owner, _demo_dataset_restored):
+    """`.tsv` 在允许的扩展名里，就必须真能读。
+
+    以前分隔符按「逗号优先」试，tab 表被逗号切成一列之后**当即返回**，
+    于是错误信息长这样：`缺少必需列：is_return（文件里可用的列：订单编号\\t下单时间\\t…）`——
+    列名之间全是制表符，一眼能看出切错了，但已经没机会再试下一个分隔符。
+    """
+    raw = DEMO_CSV.replace(",", "\t").encode("utf-8")
+    r = _upload(owner, "shop.tsv", raw)
+    assert r.status_code == 200, r.get_json()
+    assert r.get_json()["data"]["report"]["rows"] == 3
+
+
+def test_upload_parses_gbk(owner, _demo_dataset_restored):
+    """商家用 Excel 另存一下，UTF-8 就变成 GBK 了。这是最常见的一种「表打不开」。"""
+    r = _upload(owner, "gbk.csv", DEMO_CSV.encode("gb18030"))
+    assert r.status_code == 200, r.get_json()
+    assert r.get_json()["data"]["report"]["rows"] == 3
+
+
+def test_upload_header_only_is_rejected_without_touching_data(owner, _demo_dataset_restored):
+    """只有表头的空表不许以 replace 成功落库。
+
+    以前它会回「替换了 0 条」并把库里原来的数据清空——看板变成一屏零。
+    覆盖前有备份能救，但没人会觉得这是正常结局：商家只是想导一份筛选后的数据，
+    筛空了，结果整份历史被顶掉。
+    """
+    before = owner.get("/api/state").get_json()["data"]["report"]["rows"]
+    r = _upload(owner, "empty_data.csv", DEMO_CSV.splitlines()[0].encode("utf-8") + b"\n")
+    assert r.status_code == 400
+    assert "没有数据行" in r.get_json()["error"]
+    after = owner.get("/api/state").get_json()["data"]["report"]["rows"]
+    assert after == before, "被拒的上传不该动到现有数据"
+
+
+def test_upload_skips_all_blank_rows(owner, _demo_dataset_restored):
+    """整行全空的记录要丢掉：它会被当成一条正常单，把退货率的分母撑大。"""
+    head = DEMO_CSV.splitlines()[0]
+    raw = (head + "\nA001,是,尺码偏小一码,描述不符,皮衣,W1\n,,,,,\n").encode("utf-8")
+    r = _upload(owner, "blank.csv", raw)
+    assert r.status_code == 200, r.get_json()
+    assert r.get_json()["data"]["report"]["rows"] == 1
 
 
 def test_upload_accepts_csv(owner, _demo_dataset_restored):

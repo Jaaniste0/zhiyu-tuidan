@@ -396,6 +396,37 @@ def _grams(s: str, n: int = 2) -> set:
     return {t[i:i + n] for i in range(max(0, len(t) - n + 1))}
 
 
+# --------------------------------------------------- dataset 意图底下的三种问法
+# 「dataset」这一个意图底下其实是三个不同的问题：这些数**从哪来**、**有多少**、
+# **按什么口径算的**。原先一概从「数据来源与口径」开头、三节全给一遍，
+# 于是「你的数据哪来的」和「多少条数据」拿到逐字相同的回答——体检里
+# 「20 个不同问题 → 不同回答」正是被这一对打红的。
+# 听懂不等于多写几节：得先答被问到的那一节，其余降为补充。
+_DATASET_FOCUS: Tuple[Tuple[str, Tuple[str, ...]], ...] = (
+    ("source", ("哪来", "哪来的", "从哪", "来源", "爬", "采集", "谁给", "导出",
+                "上传", "供应商", "接口")),
+    ("caliber", ("口径", "怎么算", "如何算", "怎么统计", "算的", "算出来",
+                 "定义", "按什么", "什么标准", "怎么判", "算式")),
+    ("scale", ("多少条", "多少单", "几条", "条数", "样本", "数据量", "多少数据",
+               "多大", "多不多", "够不够", "有几天", "多少期")),
+)
+
+
+def _dataset_focus(q: str) -> str:
+    """这句在问来源、规模，还是口径？命中词最多的一类胜；一个都没命中返回 ''。
+
+    按「命中个数」而不是「先命中就赢」：『上传的样本有多少条』两边都沾，
+    但它真正要的是条数（样本 + 多少条 两个词），所以归 scale。
+    """
+    ql = (q or "").lower()
+    best, hit = "", 0
+    for name, kws in _DATASET_FOCUS:
+        n = sum(1 for k in kws if k in ql)
+        if n > hit:
+            best, hit = name, n
+    return best
+
+
 class StoreAgent:
     def __init__(self, df: pd.DataFrame, retriever, store_name: Optional[str] = None):
         self.df = df
@@ -596,7 +627,7 @@ class StoreAgent:
         # 保证常见问法的行为与延迟一字不变。
         plan = self._plan_multi(q)
         if plan:
-            return self._ask_multi(plan, period, t0)
+            return self._ask_multi(plan, period, t0, mute)
 
         sku = self._resolve_sku(q)
         reason = self._resolve_reason(q)
@@ -744,7 +775,8 @@ class StoreAgent:
         # 对单个问题只有噪声，而且会让延迟多出一次调度。
         return plan[:multi.MAX_PARTS] if len(plan) >= 2 else []
 
-    def _ask_multi(self, plan: List[dict], period: Optional[str], t0: float) -> dict:
+    def _ask_multi(self, plan: List[dict], period: Optional[str], t0: float,
+                   mute: Optional[List[str]] = None) -> dict:
         """逐个模块单独算，再把结果拼成一份带编号的回复。"""
         blocks: List[dict] = []
         tools: List[dict] = []
@@ -752,6 +784,11 @@ class StoreAgent:
 
         for i, item in enumerate(plan, start=1):
             handler = self._handler(item["intent"])
+            # 「以后别再推 X」这条偏好必须跟着拆解走一遍：单意图那条路早就接了，
+            # 拆解这条路原先漏了——同一句「我该先改哪里」单独问会跳过 X，
+            # 后面挂个「另外」再问就又推回 X。同一件事两套行为，商家只会觉得没记住。
+            if item["intent"] == "advice" and mute:
+                handler = functools.partial(self._ans_advice, mute=mute)
             try:
                 # 传子句而不是整句：检索类回答（证据）把 q 直接当 query 用，
                 # 整句进去会把「能省多少钱」这些词也塞进检索，反而召回不准。
@@ -1700,41 +1737,133 @@ class StoreAgent:
         rep = getattr(self, "report", None) or {}
         ind = rep.get("industry") or {}
         n_reason = len(classifier.REASON_ORDER)
-        blocks = [h("数据来源与口径")]
-        blocks.append(ul([
-            f"样本：{rep.get('rows', len(self.df))} 条订单评价记录，其中"
-            f"{self._t('problem')} {rep.get('returns', int(self.df['is_return'].sum()))} 条",
-            f"周期：{'、'.join(pcn(x) for x in self.periods)}",
-            f"{self._t('item')}：{self.df['sku_id'].nunique()} 个{self._t('item_unit')}，"
-            f"覆盖 {'、'.join(sorted(set(self.df['cat2'].astype(str)))[:6])}",
-            "字段：订单编号、下单时间、品名、成交金额、是否"
-            f"{self._t('problem')}、平台粗原因、评价原文、成本拆解",
-        ]))
-        blocks.append(h("行业档案"))
-        blocks.append(kv([
-            ("当前行业", f"{self.profile.name}（{self.profile.short}）"),
-            ("怎么定的", {
-                "auto": "从上传的表里自动识别（品名、类目、评价正文三类信号加权）",
-                "manual": "你手动指定的",
-                "demo": "用的是内置演示集",
-                "fallback": "信号不足，退回通用零售档案",
-            }.get(ind.get("decided_by") or "", "当前会话沿用的档案")),
-            ("置信度", f"{ind['confidence']:.2f}" if isinstance(ind.get("confidence"), (int, float)) else "—"),
-            ("原因体系", f"{n_reason} 类 · " + "、".join(
-                classifier.REASON_DEFS[c]["name"] for c in classifier.REASON_ORDER[:4])
-                + ("…" if n_reason > 4 else "")),
-        ]))
-        blocks.append(h("平台粗标签 → Agent 细归因"))
-        blocks.append(p("平台导出只有「质量问题 / 描述不符 / 物流问题」这一层粗原因，"
-                        f"颗粒度不够指导动作。Agent 在此之上把评价原文归到 {n_reason} 类细原因，"
-                        "并给出子维度和置信度。换行业时，这 "
-                        f"{n_reason} 类整体换掉，底层算法一行不改。"))
-        rec = getattr(self, "recent_confusion", None)
-        if rec:
-            blocks.append(note(f"近期归因置信度低于 0.5 的样本 {rec} 条，已在回执栏标出，可人工抽检。"))
-        tools = [{"name": "data_loader.build_dataset", "detail": rep.get("source", ""),
-                  "rows": rep.get("rows", len(self.df))}]
-        return blocks, self._receipt("dataset", tools, rep.get("source", ""))
+        # 这三个数在四条分支里都要用，先归一化：report 可能是空 dict（老库没存 report），
+        # 也可能 return_rate 是 None（少于 2 行时算不出来），直接用会在格式化处炸。
+        rows_n = int(rep.get("rows") or len(self.df))
+        rets_n = int(rep.get("returns") if rep.get("returns") is not None
+                     else int(self.df["is_return"].sum()) if "is_return" in self.df else 0)
+        rate = rep.get("return_rate")
+        if not isinstance(rate, (int, float)):
+            rate = (rets_n / rows_n * 100) if rows_n else 0.0
+        src = rep.get("source") or "—"
+        n_item = int(rep.get("products") if rep.get("products") is not None
+                     else (self.df["sku_id"].nunique() if "sku_id" in self.df else 0))
+        per_txt = "、".join(pcn(x) for x in self.periods) or "—"
+        is_demo = bool(rep.get("is_demo")) or str(src).startswith("内置演示集")
+        focus = _dataset_focus(q)
+        blocks: List[dict] = []
+
+        if focus == "source":
+            # 问的是「哪来的」，就先把来源说死，规模降成一句补充。
+            blocks.append(h("这些数从哪来"))
+            if is_demo:
+                blocks.append(p(f"现在库里这份是{src}，不是你上传的经营数据。"
+                                "它跟着行业档案走：换个行业，这份演示集一起换，"
+                                "把整条分析链路先跑通；你上传自己的表之后，它就退场了。"))
+            else:
+                blocks.append(p(f"来自你自己上传的表：{src}。Agent 不去外部爬数据、"
+                                "不连第三方接口、不补造样本——这份回答里的每个数字都只从"
+                                "这张表算出来，换一张表，数字跟着换。"))
+            mapping = rep.get("matched_columns") or {}
+            col_txt = "、".join(f"{v} → {k}" for k, v in list(mapping.items())[:8]) \
+                if isinstance(mapping, dict) and mapping else "—"
+            if isinstance(mapping, dict) and len(mapping) > 8:
+                col_txt += f"（共 {len(mapping)} 列）"
+            raw_n = int(rep.get("rows_raw") or rows_n)
+            blocks.append(kv([
+                ("来源", src),
+                ("读进来", f"{raw_n:,} 行 → 清洗后 {rows_n:,} 条"
+                          + ("（去掉了表头/空行/重复行）" if raw_n != rows_n else "")),
+                ("认出的列", col_txt),
+                ("缺的列", "、".join(str(x) for x in (rep.get("missing_columns") or [])) or "无"),
+                ("指纹", str(rep.get("fingerprint") or "—")
+                 + "（表一换，指纹就变，可用来确认这批结论是哪份数据算的）"),
+            ]))
+            blocks.append(note(
+                f"规模：{rows_n:,} 条记录、{n_item} 个{self._t('item_unit')}、{per_txt}，"
+                f"其中{self._t('problem')} {rets_n:,} 条。要问「多少条」直接问，我先给数。"))
+            rec = getattr(self, "recent_confusion", None)
+            if rec:
+                blocks.append(note(f"另：近期归因置信度低于 0.5 的有 {rec} 条，已在回执栏标出。"))
+
+        elif focus == "caliber":
+            # 问的是「怎么算的」，就不谈规模，逐条给判定规则——这一节最容易被当成黑箱。
+            blocks.append(h("口径：这些数是怎么算出来的"))
+            blocks.append(kv([
+                ("一条记录", "上传表的一行（同一订单同一商品算一行）"),
+                ("算不算退货", "直接读你表里「是否退货 / 是否退款 / 退货标识」那一列；"
+                              "读不出来的按未退货处理，并在数据页写明有几行没读出来"),
+                (self._t("problem_rate"), f"{self._t('problem')}条数 ÷ 记录总数（{rows_n:,} 条为分母）"),
+                ("损耗", "单笔 = 退回运费 + 包装耗材 + 二次销售折价 + 客服处理，四项逐单相加"),
+                ("归因", f"{n_reason} 类细分：评价原文关键词 + 平台粗原因先验 + 图像特征，"
+                        "三路加权取最大，同时给出子维度与置信度"),
+                ("周期", f"按下单时间切，当前 {per_txt}"),
+                ("不计入", "毛利损失、流量沉没成本、口碑折损——不是已实现成本，不入账"),
+            ]))
+            blocks.append(p("同一句话问两次，上面的数逐字相同：判定走的是规则和已定档的先验，"
+                            "不掷色子，也不让大模型参与计算。要核对某个数，右侧回执栏"
+                            "「本轮回执」里写着这一轮调了哪个函数、用的什么公式。"))
+            blocks.append(note(f"规模：{rows_n:,} 条记录，其中{self._t('problem')} {rets_n:,} 条"
+                               f"（{PCT(rate)}）。来源：{src}。"))
+
+        elif focus == "scale":
+            # 问的是「有多少」，就先给条数，再拆开都是些什么，不铺垫。
+            blocks.append(h("库里现在有多少数据"))
+            blocks.append(p(f"{rows_n:,} 条订单评价记录，其中{self._t('problem')} {rets_n:,} 条"
+                            f"（{PCT(rate)}）；覆盖 {n_item} 个{self._t('item_unit')}、{per_txt}。"))
+            tb: List[List[str]] = [["全部记录", f"{rows_n:,}", "100.0%"]]
+            if rows_n:
+                tb.append([f"其中{self._t('problem')}", f"{rets_n:,}", PCT(rets_n / rows_n * 100)])
+                tb.append(["其余正常单", f"{rows_n - rets_n:,}", PCT((rows_n - rets_n) / rows_n * 100)])
+            low = int(rep.get("low_conf") or 0)
+            if low:
+                tb.append(["归因置信度 < 0.5", f"{low:,}", PCT(low / rows_n * 100)])
+            mixed = int(rep.get("mixed") or 0)
+            if mixed:
+                tb.append(["多因并列（混因）", f"{mixed:,}", PCT(mixed / rows_n * 100)])
+            blocks.append(table(["口径", "条数", "占比"], tb))
+            blocks.append(note(f"来源：{src}。想看这些数怎么算的，问「口径是什么」；"
+                               "想换一份表，在数据页上传。"))
+
+        else:
+            # 什么都没指明（「数据集是什么」「换一份数据」）：给全一份说明卡。
+            blocks.append(h("数据来源与口径"))
+            blocks.append(ul([
+                f"样本：{rows_n:,} 条订单评价记录，其中{self._t('problem')} {rets_n:,} 条",
+                f"周期：{per_txt}",
+                f"{self._t('item')}：{n_item} 个{self._t('item_unit')}，"
+                f"覆盖 {'、'.join(sorted(set(self.df['cat2'].astype(str)))[:6])}",
+                "字段：订单编号、下单时间、品名、成交金额、是否"
+                f"{self._t('problem')}、平台粗原因、评价原文、成本拆解",
+            ]))
+            blocks.append(h("行业档案"))
+            blocks.append(kv([
+                ("当前行业", f"{self.profile.name}（{self.profile.short}）"),
+                ("怎么定的", {
+                    "auto": "从上传的表里自动识别（品名、类目、评价正文三类信号加权）",
+                    "manual": "你手动指定的",
+                    "demo": "用的是内置演示集",
+                    "fallback": "信号不足，退回通用零售档案",
+                }.get(ind.get("decided_by") or "", "当前会话沿用的档案")),
+                ("置信度", f"{ind['confidence']:.2f}"
+                           if isinstance(ind.get("confidence"), (int, float)) else "—"),
+                ("原因体系", f"{n_reason} 类 · " + "、".join(
+                    classifier.REASON_DEFS[c]["name"] for c in classifier.REASON_ORDER[:4])
+                    + ("…" if n_reason > 4 else "")),
+            ]))
+            blocks.append(h("平台粗标签 → Agent 细归因"))
+            blocks.append(p("平台导出只有「质量问题 / 描述不符 / 物流问题」这一层粗原因，"
+                            f"颗粒度不够指导动作。Agent 在此之上把评价原文归到 {n_reason} 类细原因，"
+                            "并给出子维度和置信度。换行业时，这 "
+                            f"{n_reason} 类整体换掉，底层算法一行不改。"))
+            rec = getattr(self, "recent_confusion", None)
+            if rec:
+                blocks.append(note(f"近期归因置信度低于 0.5 的样本 {rec} 条，"
+                                   "已在回执栏标出，可人工抽检。"))
+
+        tools = [{"name": "data_loader.build_dataset", "detail": f"{src} · {focus or 'all'}",
+                  "rows": rows_n}]
+        return blocks, self._receipt("dataset", tools, src)
 
     def _ans_capability(self, q, sku, reason, period):
         n = len(classifier.REASON_ORDER)

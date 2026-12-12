@@ -95,6 +95,15 @@ def build_dataset(source=None, filename: str = "reviews_demo.csv",
     df0 = read_table(io.BytesIO(raw), filename)
     df, info, rows_in = clean(df0)
 
+    # 空表在这里就拦住，别让它走到写库那一步。
+    # 「只有表头」的导出很常见（商家按条件筛了一遍、结果一条没有），
+    # 以前它会以 mode=replace 成功落库：响应写「替换了 0 条」，库里原来的数据
+    # 被清空，看板变成一屏零。虽然覆盖前有备份能救回来，但没人会觉得这是正常结局。
+    if len(df) == 0:
+        raise ValueError(
+            f"表里没有数据行（读到 {rows_in} 行，清洗后 0 行）。"
+            "如果是筛选后导出的，请确认筛选条件；原来的数据没有被改动。")
+
     if industry_key:
         prof = industry.get(industry_key)
         det = {"key": prof.key, "name": prof.name, "confidence": 1.0,

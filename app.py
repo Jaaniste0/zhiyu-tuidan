@@ -701,6 +701,13 @@ STREAM_BUDGET = float(os.environ.get("STREAM_BUDGET_MS", "0")) / 1000.0
 # 被藏在了本来就有的流式节奏里，用户感知不到额外等待。
 LLM_TIMEOUT = float(os.environ.get("LLM_TIMEOUT_S", "8"))
 
+# 非流式这条是**同步**等模型往返的：它没有流式那层「先从块、后补润色」的掩护，
+# 一次请求的墙钟时间 = 本机计算 + 整段模型往返。所以这里单独给一个更紧的预算：
+# 结论 30 ms 就算完了，却为了补一句口播让接口挂 2 秒以上，对接方会认为系统慢。
+# 超时后润色标记为「已跳过」，正文一个字不少。
+# 想让企业那边自己调，把 LLM_JSON_TIMEOUT_S 设大即可；LLM_TIMEOUT 仍是上限。
+LLM_JSON_TIMEOUT = min(LLM_TIMEOUT, float(os.environ.get("LLM_JSON_TIMEOUT_S", "2.5")))
+
 # 只给「有实打实结论可复述」的意图润色。日常对话、范围外、能力说明不润：
 # 这三类没有事实包，让模型张嘴就是给它机会编。
 #
@@ -818,33 +825,81 @@ class ChatResource(Resource):
             return guard
         STATE.ensure()
         body = request.get_json(silent=True) or {}
-        q = (body.get("q") or "").strip()
+        if not isinstance(body, dict):
+            return err("请求体必须是 JSON 对象", 400)
+        # 入参先过类型关。以前这里写的是 (body.get("q") or "").strip()，
+        # 传个数字进来就是 500，而且把 `'int' object has no attribute 'strip'`
+        # 原样回给了调用方——对接方的日志里会看到我们内部的异常字符串。
+        # 类型不对是调用方的问题，给 400 和一句能照着改的话。
+        raw_q = body.get("q")
+        if not isinstance(raw_q, str):
+            return err("q 必须是字符串", 400)
+        q = raw_q.strip()
         if not q:
             return err("问题不能为空", 400)
+        # 上限不是为了防谁，是为了让「粘了一整篇报告进来」有个确定的结局：
+        # 现在它会走完整条意图+检索链路，然后在几秒后给出一句和问题无关的概览。
+        if len(q) > 2000:
+            return err(f"问题太长（{len(q)} 字，上限 2000），请拆成几句问", 400)
+
         period = body.get("period")
-        if period and period not in STATE.agent.periods:
+        if not isinstance(period, str) or period not in STATE.agent.periods:
             period = None
+
+        # stream 只认布尔。但对接方从 shell / 表单里传过来常常是 "false"，
+        # 直接当真值处理会让「我要 JSON」的请求收到一串 SSE。
+        stream = body.get("stream", None)
+        if isinstance(stream, str):
+            stream = stream.strip().lower() not in ("false", "0", "no", "off", "")
+
+        # polish：要不要那一段「口播版结论」。默认要，但必须能关。
+        # 对接方调 /api/chat 多半是要结构化的结论去做事，不是要一句口播；
+        # 而这条路径是同步等模型的，关不掉就只能靠压超时来省时间——那等于
+        # 要么等满、要么随机丢润色，两种都不体面。给个显式开关最省事。
+        want_polish = body.get("polish", True)
+        if isinstance(want_polish, str):
+            want_polish = want_polish.strip().lower() not in ("false", "0", "no", "off", "")
+        want_polish = bool(want_polish)
 
         me = _user()
         added, recalled, mute, pure = _memory_ctx(me["username"], q)
 
-        if body.get("stream") is False:
-            # 非流式这条只给脚本和自检用，不讲究延迟，直接同步润色
+        if stream is False:
+            t_calc = time.perf_counter()
             if pure:
                 out = _memory_reply(added, me["username"], me["name"])
             else:
                 out = STATE.agent.ask(q, period=period, mute=mute)
-                if out["intent"] in LLM_INTENTS and llm_client.enabled():
+            calc_ms = int((time.perf_counter() - t_calc) * 1000)
+
+            llm_ms = 0
+            # 只要这个意图「本该有口播版」，就一定给出 polish 字段并把原因写清楚：
+            # 少一个字段，对接方分不清是「这次没润色」还是「接口版本不对」。
+            if not pure and out["intent"] in LLM_INTENTS:
+                if not want_polish:
+                    out["polish"] = {"text": "", "accepted": False, "ms": 0,
+                                     "model": "", "reason": "按请求关闭（polish=false）"}
+                elif not llm_client.enabled():
+                    out["polish"] = {"text": "", "accepted": False, "ms": 0, "model": "",
+                                     "reason": "润色层未启用（没有 API key 或 LLM_ON=0）"}
+                else:
+                    t_llm = time.perf_counter()
                     facts = llm_client.facts_from_blocks(
                         out["blocks"], q, out["intent"],
                         period or getattr(STATE.agent, "current", ""))
-                    out["polish"] = llm_client.polish(facts, timeout=LLM_TIMEOUT)
+                    out["polish"] = llm_client.polish(facts, timeout=LLM_JSON_TIMEOUT)
+                    llm_ms = int((time.perf_counter() - t_llm) * 1000)
+            if not pure:
                 # 记忆摆在润色之后处理：facts 只该来自数据结论，
                 # 把用户自己的话喂进去，模型会把它当事实复述一遍。
                 out["blocks"] = _attach_memo(out["blocks"], recalled)
                 if added:
                     out["blocks"].append(agent_mod.note(
                         f"另外，已记下一条「{added['kind_name']}」：{added['text']}"))
+            # 两个耗时分开报：混成一个数，看到 750 ms 时分不清是本机算得慢
+            # 还是在等模型——排查方向完全相反。
+            out["timing"] = {"calc_ms": calc_ms, "llm_ms": llm_ms,
+                             "total_ms": calc_ms + llm_ms}
             out["memory"] = {"added": added, "recalled": recalled, "mute": mute}
             out["industry_hint"] = _industry_hint(q)
             return ok(out)
@@ -878,7 +933,7 @@ class ChatResource(Resource):
             # 先把润色请求发出去，再慢慢推块——模型往返与流式节奏重叠，不叠加
             box = {}
             th = None
-            if res["intent"] in LLM_INTENTS and llm_client.enabled():
+            if res["intent"] in LLM_INTENTS and llm_client.enabled() and want_polish:
                 facts = llm_client.facts_from_blocks(
                     blocks, q, res["intent"], period or getattr(STATE.agent, "current", ""))
 
@@ -1366,8 +1421,13 @@ class MemoryResource(Resource):
             return guard
         me = _user()
         body = request.get_json(silent=True) or {}
-        text = (body.get("text") or "").strip()
-        kind = (body.get("kind") or "note").strip()
+        if not isinstance(body, dict):
+            return err("请求体必须是 JSON 对象", 400)
+        raw_text = body.get("text")
+        if not isinstance(raw_text, str):
+            return err("text 必须是字符串", 400)
+        text = raw_text.strip()
+        kind = body.get("kind") if isinstance(body.get("kind"), str) else "note"
         if len(text) < 2:
             return err("至少写两个字，太短的东西记了也用不上", 400)
         if len(text) > 200:

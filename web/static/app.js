@@ -181,7 +181,11 @@
 
   function esc(s) {
     return String(s == null ? "" : s)
-      .replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+      .replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;")
+      // 引号也要转：这个名字既用在文本里，也拼进过 title='…' 这类属性。
+      // 商品名和评价内容都来自商家上传的表格，里面出现一个单引号就能闭合属性、
+      // 再加一个 onmouseover——那是最容易被现场演示打穿的一处。
+      .replace(/"/g, "&quot;").replace(/'/g, "&#39;");
   }
 
   function toast(msg, bad) {
