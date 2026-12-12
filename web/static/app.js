@@ -1052,7 +1052,11 @@
   var INTENT_CN = {
     overview: "整体概览", why: "单品归因", compare: "主因迁移", finance: "财务测算",
     advice: "整改建议", evidence: "证据检索", ab: "A/B 验证", dataset: "数据口径",
-    capability: "能力说明", chat: "日常对话", offtopic: "范围外", multi: "综合问答"
+    capability: "能力说明", chat: "日常对话", offtopic: "范围外", multi: "综合问答",
+    // 实体校验后分出来的几条：问的是哪个实体，就标哪一类，不笼统写「概览」
+    sku_rate: "单品指标", date_window: "按月统计", out_of_range: "时段对照",
+    forecast: "趋势推算", list: "评价清单", sku_rank: "商品排名", judge: "水平判断",
+    industry_cmp: "行业对比"
   };
 
   function paintReceipt(rc) {

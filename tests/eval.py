@@ -30,6 +30,7 @@ from __future__ import annotations
 
 import os
 import sys
+from typing import List
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
@@ -41,48 +42,60 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 GT = {"apparel": os.path.join(ROOT, "data", "_ground_truth.csv"),
       "food": os.path.join(ROOT, "data", "_ground_truth_food.csv")}
 
-#: 意图用例。前面是问题，后面是期望意图。按行业分开写，因为词不一样。
-INTENT_CASES = {
-    "apparel": [
-        ("为什么皮衣退货高？", "why"),
-        ("主因是怎么变的？", "compare"),
-        ("能省多少钱？", "finance"),
-        ("我现在该改哪里？", "advice"),
-        ("看看尺码的差评原文", "evidence"),
-        ("第7周话术有效吗", "ab"),
-        ("你的数据哪来的", "dataset"),
-        ("你能做什么", "capability"),
-        # 命中 why 的词但没有商品/原因实体，应退到整体概览而不是抛异常
-        ("为什么退货这么多", "overview"),
-        ("退货率高吗", "overview"),
-        # 范围闸门：与项目无关的问题不硬答，打招呼也不冷处理
-        ("今天天气怎么样", "offtopic"),
-        ("帮我写一首诗", "offtopic"),
-        ("股票明天涨吗", "offtopic"),
-        ("帮我优化一下代码", "offtopic"),
-        ("你好", "chat"),
-        ("谢谢", "chat"),
-    ],
-    "food": [
-        ("为什么差评里太甜最多？", "why"),
-        ("主因是怎么变的？", "compare"),
-        ("能省多少钱？", "finance"),
-        ("我现在该改哪一步？", "advice"),
-        ("看看冰块太多的原话", "evidence"),
-        ("哪类差评最花钱", "advice"),
-        ("你的数据哪来的", "dataset"),
-        ("你能做什么", "capability"),
-        ("为什么差评这么多", "overview"),
-        ("差评率高吗", "overview"),
-        ("今天天气怎么样", "offtopic"),
-        ("帮我写首歌", "offtopic"),
-        ("股票明天涨吗", "offtopic"),
-        ("帮我优化一下代码", "offtopic"),
-        ("你好", "chat"),
-        ("谢谢", "chat"),
-    ],
-}
+#: 意图红线的两条底线。
+#: 拒答率（业务问句被判 offtopic/chat）必须为 0——这是最伤的一件事：
+#: 用户问了店里的事，系统回「这个问题我答不了」，三次就不再用。
+#: 准确率留 4 个点的余量，用来吸收问法本身的歧义（「退货率高吗」既可当
+#: 概览也可当判断），但不再是「全对才算过」——全对只能靠把语料写简单。
+INTENT_MIN_RATE = 0.96
+INTENT_CSV = os.path.join(os.path.dirname(os.path.abspath(__file__)), "intent_cases.csv")
 
+#: 派生用的真实口语前后缀。手写语料是骨架，这一层是压力：
+#: 老板真开口时不会只说 CSV 里那几百句，前面常带称呼和客套，后面常带语气词。
+#: 6 种组合（含原句）把每次评测的量级从「几百条」抬到「上千条」——
+#: 拒答率这种比例指标，几百条的样本连一次退化都测不准。
+INTENT_PRE = ("", "帮我看看，", "问一下，")
+INTENT_SUF = ("", "呢")
+
+
+def _intent_variants(q: str):
+    """原句 + 5 种派生。前后缀都取自真实对话，不是随机字符串。"""
+    for pre in INTENT_PRE:
+        for suf in INTENT_SUF:
+            v = f"{pre}{q}{suf}".strip()
+            if v != q:
+                yield v
+
+
+def _intent_hit(got: str, accept) -> bool:
+    """判「这次算不算答对」。
+
+    两个口径上的处理，都是被真实问法逼出来的：
+      ① 越界类（offtopic）和闲聊类（chat）合并成一个桶。它们的区别只是
+         「是不是寒暄」，对商家来说是同一件事——这句话不该由销售助手回答。
+         加了「你好，」前缀的越界句被判 chat，不算答错。
+      ② 拒答只看业务句。业务句落到 offtopic/chat 才是事故。
+    """
+    if got in accept:
+        return True
+    return accept[0] in ("offtopic", "chat") and got in ("offtopic", "chat")
+
+
+def load_intent_cases(key: str):
+    """读 tests/intent_cases.csv：一行一个真实问法，accept 用 | 分隔可接受意图。
+
+    放在 CSV 里而不是写死在代码里，是为了让「加一条真实问法」的成本
+    降到改一行——语料能长大，红线才有意义。
+    """
+    import csv
+    with open(INTENT_CSV, encoding="utf-8-sig") as f:
+        rows = [r for r in csv.DictReader(f) if r["industry"] == key]
+    out = []
+    for r in rows:
+        accept = [x.strip() for x in (r["accept"] or "").split("|") if x.strip()]
+        if r["question"].strip() and accept:
+            out.append((r["question"].strip(), accept, (r.get("note") or "").strip()))
+    return out
 
 def hr(t):
     print("\n" + "─" * 68)
@@ -239,20 +252,79 @@ def run(key: str = "apparel") -> dict:
         eff = ad.get("effect") or {}
         print(f"  {ad['title'][:26]:<28} 效果依据：{eff.get('basis', 'none')}")
 
-    hr(f"【{prof.name}】8. 意图路由")
-    cases = INTENT_CASES[key]
-    ok = 0
-    for q, want in cases:
-        try:
-            got = ag.ask(q)["intent"]
-        except Exception as e:  # noqa: BLE001
-            got = f"异常 {e.__class__.__name__}: {e}"
-        flag = "OK " if got == want else "!! "
-        ok += got == want
-        print(f"  {flag}{q:<20} → {got}")
-    print(f"  命中 {ok}/{len(cases)}")
-    assert ok == len(cases), "意图路由未全覆盖"
-    out["intent"] = f"{ok}/{len(cases)}"
+    cases = load_intent_cases(key)
+    # 每条派生 5 个变体（6 种组合里去掉「原句」那一格）。
+    n_var = len(cases) * (len(INTENT_PRE) * len(INTENT_SUF) - 1)
+    hr(f"【{prof.name}】8. 意图路由（手写语料 {len(cases)} 条 → 派生 {n_var} 条）")
+    # 这一节的红线不是「全对」——问法本身有歧义（「退货率高吗」既可以当概览
+    # 也可以当判断），所以每条允许一组可接受意图。真正不许发生的是这两件：
+    #   ① 该答的判成 offtopic/chat（拒答）；
+    #   ② 拒答率不为 0。
+    # 之前只用 16 条书面问法，命中 100%，而真实口语问句里 12 条有 8 条被拒——
+    # 100% 这个数字本身没有意义，因为它只证明了「语料是我挑的」。
+    # 现在两层：手写语料给「问法覆盖」，派生语料给「同一句话换个说法还认不认」。
+    # 67% 那种退化无论出现在哪一层，都会当场失败。
+    def _run(items):
+        """跑一批问句，返回 (命中数, 总数, 未命中明细, 误拒明细, 分意图表)。"""
+        okn, wrong, rejected, per = 0, [], [], {}
+        for q, accept in items:
+            try:
+                got = ag.ask(q)["intent"]
+            except Exception as e:  # noqa: BLE001
+                got = f"异常 {e.__class__.__name__}: {e}"
+            bucket = per.setdefault(accept[0], {"n": 0, "ok": 0})
+            bucket["n"] += 1
+            if _intent_hit(got, accept):
+                okn += 1
+                bucket["ok"] += 1
+            else:
+                wrong.append((q, accept, got))
+            if accept[0] not in ("offtopic", "chat") and got in ("offtopic", "chat"):
+                rejected.append(q)
+        return okn, len(items), wrong, rejected, per
+
+    okn, total, wrong, rejected, per = _run([(q, a) for q, a, _n in cases])
+
+    print(f"  {'意图':<14}{'条数':>5}{'命中':>5}{'通过率':>8}")
+    for k in sorted(per, key=lambda x: -per[x]["n"]):
+        b = per[k]
+        print(f"  {k:<14}{b['n']:>5}{b['ok']:>5}{b['ok'] / b['n'] * 100:>7.0f}%")
+    print(f"  手写语料：命中 {okn}/{total} = {okn / total * 100:.1f}%"
+          f" · 误拒 {len(rejected)} = {len(rejected) / total * 100:.1f}%")
+
+    # 派生层：同一句话前面加「帮我看看，」「问一下，」，后面加「呢」。
+    # 这不是为了刷条数——「现在」「最近」这类词曾经就因为多了两个字，
+    # 把已经解析到商品的问题压成概览（见 core/agent.py INTENTS 注释）。
+    var_items = []
+    for q, accept, _note in cases:
+        for v in _intent_variants(q):
+            var_items.append((v, accept))
+    v_ok, v_total, v_wrong, v_rejected, _per = _run(var_items)
+    print(f"  派生语料：命中 {v_ok}/{v_total} = {v_ok / v_total * 100:.1f}%"
+          f" · 误拒 {len(v_rejected)} = {len(v_rejected) / v_total * 100:.1f}%")
+    if wrong:
+        print("  手写语料未命中（前 8 条）：")
+        for q, accept, got in wrong[:8]:
+            print(f"    「{q}」期望 {'/'.join(accept)}，实际 {got}")
+    if v_wrong:
+        print("  派生语料未命中（前 8 条，看是不是加两个字就换答案）：")
+        for q, accept, got in v_wrong[:8]:
+            print(f"    「{q}」期望 {'/'.join(accept)}，实际 {got}")
+
+    assert not rejected, (
+        f"手写语料里业务问句被判越界 {len(rejected)} 条，拒答率必须为 0：{rejected[:6]}")
+    assert not v_rejected, (
+        f"派生语料里业务问句被判越界 {len(v_rejected)} 条，拒答率必须为 0：{v_rejected[:6]}")
+    assert okn >= total * INTENT_MIN_RATE, (
+        f"手写语料意图准确率 {okn / total * 100:.1f}% 低于 {INTENT_MIN_RATE * 100:.0f}% 底线"
+        f"（未命中 {len(wrong)} 条，见上方明细）")
+    assert v_ok >= v_total * INTENT_MIN_RATE, (
+        f"派生语料意图准确率 {v_ok / v_total * 100:.1f}% 低于 {INTENT_MIN_RATE * 100:.0f}% 底线"
+        f"（未命中 {len(v_wrong)} 条，见上方明细）")
+    out["intent"] = f"{okn}/{total}"
+    out["intent_variant"] = f"{v_ok}/{v_total}"
+    out["reject_rate"] = f"{len(rejected) / total * 100:.1f}%"
+    out["reject_rate_variant"] = f"{len(v_rejected) / v_total * 100:.1f}%"
 
     hr(f"【{prof.name}】9. 润色层闸门（不联网，只验校验逻辑）")
     # 润色层的存在意义是「换个说法」，不是「多算一个数」。这一节把它必须拒绝的
@@ -354,13 +426,17 @@ def run(key: str = "apparel") -> dict:
 def cross(summary: list) -> None:
     """跨行业对比表。这张表是「一套骨架、多份档案」最直接的证据。"""
     hr("11. 跨行业一致性（同一套代码、同一套检查）")
-    print(f"  {'行业':<10}{'识别':<8}{'置信':<8}{'主因Top-1':<12}{'可接受集':<10}{'迁移':<8}{'意图':<8}")
+    print(f"  {'行业':<10}{'识别':<8}{'置信':<8}{'主因Top-1':<12}{'可接受集':<10}"
+          f"{'迁移':<6}{'意图':<10}{'派生':<10}{'误拒':<6}")
     for s in summary:
         k, conf = s.get("industry", ("", 0))
         acc = s.get("acc") or ("—", "—")
+        # 意图两列都摆出来：手写语料证明「问法覆盖了」，派生语料证明
+        # 「同一句话换个说法还认得出」。只放一列会被误读成挑过的样本。
         print(f"  {k:<10}{'自动' if k == s['key'] else '手工':<8}{conf:<8.2f}"
               f"{str(acc[0]) + '%':<12}{str(acc[1]) + '%':<10}"
-              f"{'是' if s.get('shift') else '否':<8}{s.get('intent', ''):<8}")
+              f"{'是' if s.get('shift') else '否':<8}{s.get('intent', ''):<10}"
+              f"{s.get('intent_variant', ''):<10}{s.get('reject_rate', ''):<6}")
     keys = [s["key"] for s in summary]
     if len(keys) > 1:
         print(f"\n  两套档案的原因体系不同：")
