@@ -817,6 +817,18 @@
             "<div class='k'>" + esc(p[0]) + "</div><div class='v'>" + esc(p[1]) + "</div>"));
         });
         break;
+      case "memo":
+        // 记忆块：回答里标出「这句是按你说的在答」。
+        // 刻意和数据结论长得不一样——它是用户自己说过的话，不是算出来的。
+        d = el("div", "blk memo");
+        d.appendChild(el("div", "memo-t", "按你之前交代的"));
+        (b.v.items || []).forEach(function (it) {
+          var row = el("div", "memo-i");
+          row.innerHTML = "<span class='memo-k'>" + esc(it.kind || "记忆") + "</span>" +
+            "<span class='memo-x'>" + esc(it.text) + "</span>";
+          d.appendChild(row);
+        });
+        break;
       case "chips":
         d = el("div", "chip-row");
         b.v.forEach(function (c) {
@@ -1061,7 +1073,7 @@
     // 实体校验后分出来的几条：问的是哪个实体，就标哪一类，不笼统写「概览」
     sku_rate: "单品指标", date_window: "按月统计", out_of_range: "时段对照",
     forecast: "趋势推算", list: "评价清单", sku_rank: "商品排名", judge: "水平判断",
-    industry_cmp: "行业对比"
+    industry_cmp: "行业对比", memory: "记忆"
   };
 
   function paintReceipt(rc) {
@@ -1207,6 +1219,131 @@
     }
   }
 
+  /* ---------------------------------------------------------------- 记忆 */
+  // 记忆是「人」的状态，不是「数据」的状态：换账号就是另一份。
+  // 所以这个面板每次都重新取，不做前端缓存——缓存会把上一个人的列表留在屏幕上。
+  function loadMemo() {
+    var box = $("#p-memo");
+    if (!box) return;
+    fetch("/api/memory")
+      .then(function (r) { return r.json(); })
+      .then(function (j) {
+        if (!j.ok) { box.innerHTML = "<div class='empty'>" + esc(j.error || "读取失败") + "</div>"; return; }
+        paintMemo(j.data);
+      })
+      .catch(function () {
+        box.innerHTML = "<div class='empty'>记忆读取失败。</div>";
+      });
+  }
+
+  function paintMemo(data) {
+    var box = $("#p-memo");
+    box.innerHTML = "";
+    var d = el("div", "dcard");
+    d.appendChild(el("h4", null, "<span>" + esc(data.user || "我") + " 的记忆</span><span>" +
+      (data.count || 0) + " / " + (data.limit || 60) + "</span>"));
+    // 这句话必须写在最上面：评审/同事看到列表的第一反应是「这是谁的」。
+    d.appendChild(el("div", "mem-owner",
+      "只显示当前账号（" + esc(data.username || "") + "）的记忆，换个人登录就是另一份。"));
+
+    var add = el("div", "mem-add");
+    var inp = document.createElement("input");
+    inp.id = "memText";
+    inp.maxLength = 200;
+    inp.placeholder = "记一条，例如「以后别再推物流这条」";
+    var sel = document.createElement("select");
+    sel.id = "memKind";
+    (data.kinds || []).forEach(function (k) {
+      var o = document.createElement("option");
+      o.value = k.code;
+      o.textContent = k.name;
+      sel.appendChild(o);
+    });
+    sel.value = "note";
+    var btn = el("button", null, "记下");
+    btn.type = "button";
+    btn.addEventListener("click", addMemo);
+    add.appendChild(inp);
+    add.appendChild(sel);
+    add.appendChild(btn);
+    d.appendChild(add);
+
+    var list = el("div", null);
+    list.id = "memList";
+    (data.items || []).forEach(function (m) {
+      var row = el("div", "mem-row");
+      row.innerHTML = "<span class='mem-k' data-k='" + esc(m.kind) + "'>" +
+        esc(m.kind_name || m.kind) + "</span>" +
+        "<span class='mem-t'>" + esc(m.text) + "</span>" +
+        "<span class='mem-h'>" + (m.hits ? "用过 " + m.hits + " 次" : "还没用过") + "</span>";
+      var del = el("button", "danger mem-del", "删");
+      del.type = "button";
+      del.title = "删掉这一条";
+      del.addEventListener("click", function () { delMemo(m.id); });
+      row.appendChild(del);
+      list.appendChild(row);
+    });
+    if (!(data.items || []).length) {
+      list.appendChild(el("div", "empty", "还没有记忆。对助手说「记住…」「以后别再…」就会记在这里。"));
+    }
+    d.appendChild(list);
+
+    if ((data.items || []).length) {
+      var clr = el("button", "danger", "清空我的记忆");
+      clr.type = "button";
+      clr.addEventListener("click", clearMemo);
+      d.appendChild(clr);
+    }
+    box.appendChild(d);
+  }
+
+  function memoMsg(text, bad) {
+    var box = $("#p-memo");
+    if (!box) return;
+    var m = box.querySelector(".mem-msg");
+    if (!m) {
+      m = el("div", "mem-msg");
+      box.appendChild(m);
+    }
+    m.textContent = text;
+    m.style.color = bad ? "var(--rose)" : "var(--muted)";
+  }
+
+  function addMemo() {
+    var t = ($("#memText").value || "").trim();
+    if (t.length < 2) return memoMsg("至少写两个字", true);
+    fetch("/api/memory", {
+      method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ text: t, kind: $("#memKind").value })
+    }).then(function (r) { return r.json(); }).then(function (j) {
+      if (!j.ok) return memoMsg(j.error || "没记上", true);
+      toast(j.data.item.dup ? "这条已经记过了" : "已记下 · 当前 " + j.data.count + " 条");
+      loadMemo();
+    }).catch(function () { memoMsg("没记上", true); });
+  }
+
+  function delMemo(id) {
+    fetch("/api/memory/" + id, { method: "DELETE" })
+      .then(function (r) { return r.json(); })
+      .then(function (j) {
+        if (!j.ok) return memoMsg(j.error || "删除失败", true);
+        toast("已删掉那一条 · 剩 " + j.data.count + " 条");
+        loadMemo();
+      })
+      .catch(function () { memoMsg("删除失败", true); });
+  }
+
+  function clearMemo() {
+    fetch("/api/memory", { method: "DELETE" })
+      .then(function (r) { return r.json(); })
+      .then(function (j) {
+        if (!j.ok) return memoMsg(j.error || "清空失败", true);
+        toast("已清空我的记忆（" + j.data.cleared + " 条）");
+        loadMemo();
+      })
+      .catch(function () { memoMsg("清空失败", true); });
+  }
+
   function stMsg(text, bad) {
     var m = $("#stMsg");
     if (!m) return;
@@ -1323,6 +1460,7 @@
     $$("#tabs button").forEach(function (b) { b.classList.toggle("on", b.dataset.tab === name); });
     $$(".panel").forEach(function (p) { p.classList.toggle("on", p.id === "p-" + name); });
     if (name === "staff") loadStaff();   // 名册随时可能被另一个店主页改动，每次打开都取
+    if (name === "memo") loadMemo();     // 记忆只能被自己改，但换账号就是另一份，每次打开都重取
   }
 
   /* 点表格某一行 → 右侧回执栏展开这一条的来龙去脉 */

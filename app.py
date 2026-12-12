@@ -52,6 +52,7 @@ threading.Thread(target=_preload_dense_deps, name="preload-sklearn", daemon=True
 
 from core import agent as agent_mod  # noqa: E402  (顺序有意为之：先起预载线程)
 from core import backup as backup_mod
+from core import memory as memory_mod
 from core import charts, classifier, data_loader, industry, learned, llm_client, metrics, rag, report, staff
 from core.industry import detect as industry_detect, knowledge as industry_knowledge
 from core import store as store_mod
@@ -739,6 +740,68 @@ def _industry_hint(q: str):
     }
 
 
+# --------------------------------------------------------------------- 记忆
+def _memo_block(items: List[dict]) -> dict:
+    """回答里那一行「按你之前交代的」。单独一种块类型，前端才能给它不同长相——
+    记忆和结论混在一起排版，读者分不清哪句是数据算出来的、哪句是他自己说过的。
+    """
+    return {"t": "memo", "v": {"items": [
+        {"id": m.get("id"), "kind": m.get("kind_name") or m.get("kind") or "记忆",
+         "text": m.get("text", "")} for m in items]}}
+
+
+def _attach_memo(blocks: List[dict], items: List[dict]) -> List[dict]:
+    """摆在第一段标题之后：先让人知道「这句是按什么在答」，再读结论。"""
+    if not items:
+        return blocks
+    mb = _memo_block(items)
+    for i, b in enumerate(blocks):
+        if b.get("t") == "h":
+            return blocks[:i + 1] + [mb] + blocks[i + 1:]
+    return [mb] + blocks
+
+
+def _memory_reply(added: dict, username: str, who: str) -> dict:
+    """一句纯交代（「以后别再推物流」）不跑业务计算，只回「记下了」。
+
+    这类句子拿去算指标没有意义：它不是提问。但也不能不理——用户说了「记住」，
+    系统必须给出「记到哪儿了、谁看得到」的确认，否则他不知道有没有生效。
+    """
+    cnt = memory_mod.store().count(username)
+    blocks = [
+        agent_mod.h("已记下"),
+        _memo_block([added]),
+        agent_mod.p(f"只记在「{who}」这个账号下，共 {cnt} 条。换个人登录看不到这条。"),
+        agent_mod.note("下次问到相关的事，我会带着它一起答；"
+                       "「别再…」这类偏好，会在整改建议里跳过对应的那一类。"),
+    ]
+    receipt = {"intent": "memory", "tools": [{"name": "memory.add", "detail": "按账号隔离",
+                                              "rows": 1}],
+               "scope": f"{who} 的记忆", "evidence": [], "formula": [], "rag": None,
+               "ts": time.strftime("%H:%M:%S")}
+    return {"blocks": blocks, "receipt": receipt, "intent": "memory",
+            "suggest": ["我该先改哪里", "整体情况", "为什么皮衣退货高"]}
+
+
+def _memory_ctx(username: str, q: str):
+    """把一句话拆成三件事：要不要记、要不要回忆、要不要拦截某类建议。
+
+    返回值 (added, recalled, mute, pure)。pure=这是一句纯交代，不必走业务计算。
+    """
+    mem = memory_mod.store()
+    hit = memory_mod.extract(q)
+    added = mem.add(username, hit[1], hit[0]) if hit else None
+    pure = bool(added) and not memory_mod.is_question(q)
+    # boost：记忆和问句说同一类原因时优先想起（见 MemoryStore.search 的说明）
+    recalled = [] if pure else mem.search(username, q,
+                                          boost_names=classifier.REASON_DEFS)
+    # 偏好只看这个账号的，且只取 pref 一类：「店铺事实」不是命令，
+    # 不能因为里面出现了「物流」两个字就把物流整类从建议里删掉。
+    prefs = [m["text"] for m in mem.list(username) if m["kind"] == "pref"]
+    mute = memory_mod.mute_codes(prefs, classifier.REASON_DEFS) if prefs else []
+    return added, recalled, mute, pure
+
+
 class ChatResource(Resource):
     """
     SSE 流式回答。
@@ -762,14 +825,27 @@ class ChatResource(Resource):
         if period and period not in STATE.agent.periods:
             period = None
 
+        me = _user()
+        added, recalled, mute, pure = _memory_ctx(me["username"], q)
+
         if body.get("stream") is False:
             # 非流式这条只给脚本和自检用，不讲究延迟，直接同步润色
-            out = STATE.agent.ask(q, period=period)
-            if out["intent"] in LLM_INTENTS and llm_client.enabled():
-                facts = llm_client.facts_from_blocks(
-                    out["blocks"], q, out["intent"],
-                    period or getattr(STATE.agent, "current", ""))
-                out["polish"] = llm_client.polish(facts, timeout=LLM_TIMEOUT)
+            if pure:
+                out = _memory_reply(added, me["username"], me["name"])
+            else:
+                out = STATE.agent.ask(q, period=period, mute=mute)
+                if out["intent"] in LLM_INTENTS and llm_client.enabled():
+                    facts = llm_client.facts_from_blocks(
+                        out["blocks"], q, out["intent"],
+                        period or getattr(STATE.agent, "current", ""))
+                    out["polish"] = llm_client.polish(facts, timeout=LLM_TIMEOUT)
+                # 记忆摆在润色之后处理：facts 只该来自数据结论，
+                # 把用户自己的话喂进去，模型会把它当事实复述一遍。
+                out["blocks"] = _attach_memo(out["blocks"], recalled)
+                if added:
+                    out["blocks"].append(agent_mod.note(
+                        f"另外，已记下一条「{added['kind_name']}」：{added['text']}"))
+            out["memory"] = {"added": added, "recalled": recalled, "mute": mute}
             out["industry_hint"] = _industry_hint(q)
             return ok(out)
 
@@ -779,7 +855,8 @@ class ChatResource(Resource):
             yield _sse({"type": "start", "ts": int(time.time() * 1000)})
             t_calc = time.perf_counter()
             try:
-                res = STATE.agent.ask(q, period=period)
+                res = (_memory_reply(added, me["username"], me["name"]) if pure
+                       else STATE.agent.ask(q, period=period, mute=mute))
             except Exception as e:  # noqa: BLE001
                 log.exception("对话处理失败 q=%s", q[:60])
                 yield _sse({"type": "error", "message": "处理失败，请稍后重试"})
@@ -792,6 +869,12 @@ class ChatResource(Resource):
                         "hint": hint})
 
             blocks = res["blocks"]
+            if not pure:
+                # 同上：记忆在润色取材之后加，别让它进「事实包」
+                blocks = _attach_memo(blocks, recalled)
+                if added:
+                    blocks = blocks + [agent_mod.note(
+                        f"另外，已记下一条「{added['kind_name']}」：{added['text']}")]
             # 先把润色请求发出去，再慢慢推块——模型往返与流式节奏重叠，不叠加
             box = {}
             th = None
@@ -1259,6 +1342,61 @@ class AnalyzeImageResource(Resource):
             return err(f"图像解析失败：{e}", 400)
 
 
+# --------------------------------------------------------------------- 记忆
+class MemoryResource(Resource):
+    """
+    当前账号的记忆。**用户名只从会话取**，任何接口都不接受请求体里的 username——
+    一旦接受，隔离就成了「前端不传而已」，抓包就能读别人交代过的事。
+    """
+
+    def get(self):
+        guard = need("chat")
+        if guard:
+            return guard
+        me = _user()
+        items = memory_mod.store().list(me["username"])
+        return ok({"items": items, "count": len(items), "user": me["name"],
+                   "username": me["username"],
+                   "kinds": [{"code": k, "name": v} for k, v in memory_mod.KIND_NAME.items()],
+                   "limit": memory_mod.MAX_PER_USER})
+
+    def post(self):
+        guard = need("chat")
+        if guard:
+            return guard
+        me = _user()
+        body = request.get_json(silent=True) or {}
+        text = (body.get("text") or "").strip()
+        kind = (body.get("kind") or "note").strip()
+        if len(text) < 2:
+            return err("至少写两个字，太短的东西记了也用不上", 400)
+        if len(text) > 200:
+            return err("一条记忆最多 200 字，长文请拆成几条", 400)
+        rec = memory_mod.store().add(me["username"], text, kind)
+        if not rec:
+            return err("没有记下（内容为空或重复）", 400)
+        return ok({"item": rec, "count": memory_mod.store().count(me["username"])})
+
+    def delete(self):
+        guard = need("chat")
+        if guard:
+            return guard
+        me = _user()
+        n = memory_mod.store().clear(me["username"])
+        return ok({"cleared": n, "count": 0})
+
+
+class MemoryItemResource(Resource):
+    def delete(self, mid):
+        guard = need("chat")
+        if guard:
+            return guard
+        me = _user()
+        if not memory_mod.store().delete(me["username"], mid):
+            return err("没有这条记忆（或者它不属于当前账号）", 404)
+        return ok({"deleted": mid, "count": memory_mod.store().count(me["username"])})
+
+
 # --------------------------------------------------------------------- 员工管理
 class StaffResource(Resource):
     """
@@ -1304,6 +1442,12 @@ class StaffItemResource(Resource):
             rec = staff.delete(username, me=me["username"])
         except ValueError as e:
             return err(str(e), 400)
+        # 账号没了，他的记忆也不该留着：查不到（隔离要求 username 存在），
+        # 但会变成没人能清的孤儿行，还会在 /healthz 的用户数里虚增一个。
+        try:
+            rec["memory_cleared"] = memory_mod.store().purge(username)
+        except Exception as e:  # noqa: BLE001
+            log.warning("清理记忆失败 user=%s err=%s", username, e.__class__.__name__)
         return ok(rec)
 
 
@@ -1335,6 +1479,9 @@ class HealthResource(Resource):
             "dense_ready": bool(STATE.retriever and STATE.retriever.info()["dense_ready"]),
             "retrieval": STATE.retriever.info() if STATE.retriever else {},
             "storage": st,
+            # 记忆是第二个持久化依赖：库文件坏了要能在这里看出来，
+            # 而不是等到某个账号提问时才发现「怎么不记得了」
+            "memory": memory_mod.store().health(),
             "llm": llm_client.stat(),
         })
 
@@ -1363,6 +1510,8 @@ api.add_resource(StateResource, "/api/state")
 api.add_resource(PeriodResource, "/api/period/<string:name>")
 api.add_resource(ChatResource, "/api/chat")
 api.add_resource(DetailResource, "/api/detail")
+api.add_resource(MemoryResource, "/api/memory")
+api.add_resource(MemoryItemResource, "/api/memory/<int:mid>")
 api.add_resource(StaffResource, "/api/staff")
 api.add_resource(StaffItemResource, "/api/staff/<string:username>")
 api.add_resource(StaffResetResource, "/api/staff/<string:username>/reset")

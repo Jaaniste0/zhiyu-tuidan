@@ -13,6 +13,7 @@
 
 from __future__ import annotations
 
+import functools
 import os
 import re
 import time
@@ -579,7 +580,15 @@ class StoreAgent:
         return d
 
     # ------------------------------------------------------------------ 主入口
-    def ask(self, q: str, period: Optional[str] = None) -> dict:
+    def ask(self, q: str, period: Optional[str] = None,
+            mute: Optional[List[str]] = None) -> dict:
+        """mute：本账号记忆里「以后别再推 X」的那批原因 code，只影响整改建议。
+
+        为什么从这里进来而不是改所有 handler 的签名：偏好只对「建议」这一条
+        回答有语义（别再推物流 = 别再建议我改物流），其余回答照算。
+        传参而不是写进 self，是因为 STATE.agent 是跨请求共用的单例——
+        把某个人的偏好挂在实例上，下一个请求就会读到上一个人的。
+        """
         t0 = time.time()
 
         # 一句里问了多件事时先拆开各答各的，再拼成一份回复。
@@ -601,6 +610,8 @@ class StoreAgent:
             intent, conf, handler = routed
         else:
             intent, conf, handler = base_intent, base_conf, self._handler(base_intent)
+        if intent == "advice" and mute:
+            handler = functools.partial(self._ans_advice, mute=mute)
 
         try:
             blocks, receipt = handler(q, sku, reason, period)
@@ -1546,13 +1557,26 @@ class StoreAgent:
         return blocks, self._receipt("compare", tools, f"{pcn(a)} 与 {pcn(b)} 两期对比",
                                     formula=["份额变化 = 本期占比 − 基期占比"])
 
-    def _ans_advice(self, q, sku, reason, period):
+    def _ans_advice(self, q, sku, reason, period, mute=None):
         per = period or self.current
         attr = metrics.attribution(self.df, per)
+        muted = [r for r in attr if mute and r["code"] in mute]
+        # 全被关掉时不至于交一张空表：照常给全部，但明说「你关掉的那些这里还在」，
+        # 否则界面上是一片空白，看起来像系统坏了。
+        if muted and len(muted) < len(attr):
+            attr = [r for r in attr if r["code"] not in mute]
+        elif muted:
+            muted = []
         ranked = advice_mod.rank_by_impact(attr, limit=3)
         blocks = [h("按「省多少钱」排的整改优先级")]
         blocks.append(note(f"排序口径：该原因占{self._t('problem')}比 × 该原因损耗，"
                            f"而不是占比最大者优先。"))
+        if muted:
+            # 记忆生效的地方。不写这一行，商家会以为系统漏了一类；
+            # 写清「按你交代跳过」，下次想改也知道去哪改。
+            blocks.append(note("按你之前交代的，这次不再推荐："
+                               + "、".join(r["name"] for r in muted)
+                               + "（要恢复就在「记忆」页签删掉那一条）"))
         for i, r in enumerate(ranked, 1):
             ad = advice_mod.for_reason(r["code"], self.ab)
             blocks.append(h(f"{i}. {r['name']}（可回收损耗 {MONEY(r['impact'])}，占全部损耗 {PCT(r['impact_share'])}）"))

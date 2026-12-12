@@ -193,6 +193,7 @@ HTTPS 用阿里云控制台的免费证书（下载 nginx 格式，填 `ssl_cert
 |---|---|---|
 | `dataset.db` (+ `-wal` / `-shm`) | **商家导入的数据 + 归因结果**，SQLite | **要**，这是唯一会丢的东西 |
 | `staff.db` | 员工账号 | 要（丢了等于所有人重新开号） |
+| `memory.db` | **每个账号的长期记忆**（交代过的话、偏好、决定） | 要（丢了不致命，但老板会发现自己说过的话白说了） |
 | `dataset_meta.json` | 演示集装载时的元信息快照（`.db` 里也有一份） | 可不备 |
 | `industry_cache/` | 行业知识补全的产物（每个行业一份 json，带输入指纹） | 不用（可重建，见 3.4） |
 | `reviews_demo.csv` / `_ground_truth.csv` | 服装演示集与标注真值，随代码走 | 不用（在 git 里） |
@@ -201,7 +202,7 @@ HTTPS 用阿里云控制台的免费证书（下载 nginx 格式，填 `ssl_cert
 | `accounts.json` | 账号初始模板 | 不用 |
 | `backup/` | **每次「覆盖导入」前的自动快照**（`core/backup.py`，保留最近 20 份） | 不用单独备，它本身就是备份 |
 
-代码与数据的分界很明确：**`data/` 里以 `.db` 结尾的两个文件是状态，其余是资产**。所以升级代码时 `git pull` 不会碰到数据，备份也只需要盯这两个文件。
+代码与数据的分界很明确：**`data/` 里以 `.db` 结尾的三个文件是状态**（数据集 / 账号 / 记忆），其余是资产。所以升级代码时 `git pull` 不会碰到数据，备份只需要盯这三个文件（脚本见 3.2，把 `memory.db` 一起 `.backup` 走即可）。
 
 > 顺带回答一个常见疑问：`tests/` 里没有任何数据。评测用的真值在 `data/_ground_truth.csv`（服装）与 `data/_ground_truth_food.csv`（茶饮），演示集是同目录下的两份 `reviews_demo*.csv`。
 
@@ -218,6 +219,7 @@ B=/opt/backup/zyt/$(date +%F)
 mkdir -p "$B"
 sqlite3 "$D/dataset.db" ".backup '$B/dataset.db'"
 sqlite3 "$D/staff.db"   ".backup '$B/staff.db'"
+sqlite3 "$D/memory.db"  ".backup '$B/memory.db'"
 # 只留 14 天
 find /opt/backup/zyt -maxdepth 1 -type d -mtime +14 -exec rm -rf {} +
 ```

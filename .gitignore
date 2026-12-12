@@ -39,6 +39,12 @@ data/dataset.db
 data/dataset.db-wal
 data/dataset.db-shm
 
+# 每个账号的记忆库（core/memory.py）：是「这个人」的状态，不是代码。
+# 里面是老板交代过的话，不进版本库。
+data/memory.db
+data/memory.db-wal
+data/memory.db-shm
+
 # 上传前的自动备份（core/backup.py）：是这台机器上曾经有过的数据，不是代码。
 # 只留最近 20 份，清理由 prune() 负责，不进版本库。
 data/backup/

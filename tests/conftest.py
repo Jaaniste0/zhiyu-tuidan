@@ -31,6 +31,8 @@ os.environ.setdefault("ZY_STORAGE", "sqlite")
 # 上传前备份也要隔离：上传用例会反复替换数据集，不隔离的话每跑一次 pytest
 # 就在真实的 data/backup/ 里多几份快照，还会把开发者自己备份的挤掉（prune 只留 20 份）。
 os.environ["ZY_BACKUP_DIR"] = os.path.join(_DB_TMP, "backup")
+# 记忆库同理：跑一遍 pytest 不该在真实 data/memory.db 里留下 laoban 的几句测试记忆
+os.environ["ZY_MEMORY_DB"] = os.path.join(_DB_TMP, "memory.db")
 
 import pytest  # noqa: E402
 
